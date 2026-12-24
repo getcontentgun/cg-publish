@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+#
+# Starts a built image with the JSON logs of production, waits for its health check, asks for the
+# channels of a tenant without any and for a post it has to refuse, runs admin commands in the
+# container, reads the calendar, and checks that every line of the log is a JSON log line, none
+# comes from an access log and none names the calendar URL, then removes the container. Nothing
+# reaches Meta. CI runs it after every build; locally it needs Docker.
+#
+# Usage: bin/smoke <image>
+#        SMOKE_PORT=19050 bin/smoke <image>    another port on 127.0.0.1, by default 18050
+
+set -euo pipefail
+
+readonly image="${1:-}"
+readonly port="${SMOKE_PORT:-18050}"
+readonly base="http://127.0.0.1:${port}"
+readonly health_seconds=60
+
+container=""
+work_dir=""
+failed=0
+
+cleanup() {
+    if [[ -n "${container}" ]]; then
+        if [[ "${failed}" == 1 ]]; then
+            docker logs "${container}" >&2 || true
+        fi
+        docker rm -f "${container}" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${work_dir}" ]]; then
+        rm -rf "${work_dir}"
+    fi
+}
+trap cleanup EXIT
+
+fail() {
+    failed=1
+    echo "smoke: $1" >&2
+    exit 1
+}
+
+[[ -n "${image}" ]] || { echo "Usage: bin/smoke <image>" >&2; exit 2; }
+work_dir="$(mktemp -d)"
+api_key="$(openssl rand -hex 32)"
+
+container="$(docker run -d --init -p "127.0.0.1:${port}:8050" \
+    -e "API_KEYS=${api_key}" -e "TOKEN_KEY=$(openssl rand -hex 32)" \
+    -e PUBLIC_FILES_URL=https://files.example -e ASSETS_BASE_URL=http://assets.example \
+    -e "ASSETS_KEEP_KEY=$(openssl rand -hex 32)" -e MAIL=console -e LOG_FORMAT=json "${image}")"
+
+seconds=0
+until curl -fsS -o "${work_dir}/health.json" "${base}/health" 2>/dev/null; do
+    if [[ "$(docker inspect -f '{{.State.Running}}' "${container}")" != "true" ]]; then
+        fail "the container stopped before it became healthy."
+    fi
+    seconds=$((seconds + 1))
+    ((seconds <= health_seconds)) || fail "/health did not answer within ${health_seconds} seconds."
+    sleep 1
+done
+grep -q '"version":"[^"]' "${work_dir}/health.json" || fail "/health names no version."
+
+channels="$(curl -sS -H "Authorization: Bearer ${api_key}" "${base}/v1/channels")" ||
+    fail "GET /v1/channels did not answer."
+[[ "${channels}" == '{"ok":true,"channels":[]}' ]] || fail "GET /v1/channels answered ${channels}"
+
+readonly draft='{"text": "Smoke", "channels": ["instagram"], "media": ["https://files.example/o/default/a/a.png"]}'
+refused="$(curl -sS -w ' %{http_code}' -H "Authorization: Bearer ${api_key}" \
+    -H "Content-Type: application/json" -d "${draft}" "${base}/v1/posts")" ||
+    fail "POST /v1/posts did not answer."
+[[ "${refused}" == '{"ok":false,"error":"channels: Instagram is not connected for this tenant."} 400' ]] ||
+    fail "POST /v1/posts answered ${refused}"
+
+listed="$(docker exec "${container}" python -m app.admin list)" || fail "the admin command list failed."
+[[ "${listed}" == "default: not connected; publishing is on" ]] ||
+    fail "the admin command list printed: ${listed}"
+docker exec "${container}" python -m app.admin backup /tmp/backup.sqlite3 >/dev/null ||
+    fail "the admin command backup failed."
+
+feed_url="$(docker exec "${container}" python -m app.admin feed-url default)" ||
+    fail "the admin command feed-url failed."
+[[ "${feed_url}" == https://files.example/c/*.ics ]] || fail "the admin command feed-url printed no URL."
+readonly feed_path="${feed_url#https://files.example}"
+curl -fsS -o "${work_dir}/calendar.ics" "${base}${feed_path}" || fail "the calendar did not answer."
+grep -q '^BEGIN:VCALENDAR' "${work_dir}/calendar.ics" || fail "the calendar is none."
+
+docker logs "${container}" >"${work_dir}/log" 2>&1
+python3 - "${work_dir}/log" <<'PYTHON' || fail "the log holds a line that is no JSON log line."
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as log:
+    for number, line in enumerate(log, start=1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            record = None
+        if not isinstance(record, dict) or not {"time", "level", "logger", "msg"} <= set(record):
+            sys.exit(f"line {number} is no JSON log line: {line.strip()[:300]}")
+        if " HTTP/1." in str(record["msg"]):
+            sys.exit(f"line {number} comes from an access log: {line.strip()[:300]}")
+PYTHON
+if grep -qF -- "${feed_path}" "${work_dir}/log"; then
+    fail "the log names the calendar URL."
+fi
+
+[[ "$(docker exec "${container}" id -u)" != "0" ]] || fail "the container runs as root."
+[[ "$(docker exec "${container}" stat -c %u /data)" == "$(docker exec "${container}" id -u)" ]] ||
+    fail "/data does not belong to the user of the service."
+echo "smoke: passed (${image})"

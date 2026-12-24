@@ -1,0 +1,515 @@
+import fcntl
+import os
+import secrets
+import sqlite3
+import tempfile
+from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TextIO
+
+from app.config import Settings
+from app.crypto import SealError, Vault
+
+DATABASE = "publish.sqlite3"
+SIDE_FILES = ("", "-wal", "-shm")
+LOCK_FILE = "publish.lock"
+BUSY_TIMEOUT_S = 10.0
+
+FACEBOOK = "facebook"
+INSTAGRAM = "instagram"
+CHANNELS = (INSTAGRAM, FACEBOOK)
+
+SCHEDULED = "scheduled"
+PUBLISHING = "publishing"
+PUBLISHED = "published"
+FAILED = "failed"
+UNKNOWN = "unknown"
+CANCELLED = "cancelled"
+
+# One entry per version of the schema. An entry that was released stays as it is; a change is a
+# new entry.
+MIGRATIONS: tuple[tuple[str, ...], ...] = (
+    (
+        """CREATE TABLE connections (
+            tenant TEXT PRIMARY KEY,
+            page_id TEXT NOT NULL,
+            page_name TEXT NOT NULL,
+            instagram_id TEXT,
+            instagram_username TEXT,
+            token TEXT NOT NULL,
+            notify TEXT NOT NULL,
+            connected_at BIGINT NOT NULL
+        )""",
+        """CREATE TABLE feeds (
+            tenant TEXT PRIMARY KEY,
+            token TEXT NOT NULL UNIQUE
+        )""",
+        """CREATE TABLE posts (
+            id TEXT PRIMARY KEY,
+            tenant TEXT NOT NULL,
+            text TEXT NOT NULL,
+            publish_at BIGINT NOT NULL,
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+        )""",
+        "CREATE INDEX posts_by_tenant ON posts (tenant, publish_at)",
+        """CREATE TABLE post_media (
+            post_id TEXT NOT NULL REFERENCES posts (id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            source_url TEXT NOT NULL,
+            url TEXT NOT NULL,
+            expires_at BIGINT NOT NULL,
+            PRIMARY KEY (post_id, position)
+        )""",
+        """CREATE TABLE targets (
+            post_id TEXT NOT NULL REFERENCES posts (id) ON DELETE CASCADE,
+            channel TEXT NOT NULL,
+            status TEXT NOT NULL,
+            container_id TEXT,
+            committed_at BIGINT,
+            published_id TEXT,
+            permalink TEXT,
+            error TEXT,
+            published_at BIGINT,
+            notified_at BIGINT,
+            PRIMARY KEY (post_id, channel)
+        )""",
+        "CREATE INDEX targets_by_status ON targets (status)",
+    ),
+)
+
+
+@dataclass(frozen=True)
+class Channel:
+    channel: str
+    id: str
+    name: str
+
+
+@dataclass(frozen=True)
+class Connection:
+    """The accounts one tenant publishes to. The token is not part of it: Store.token() is the
+    only way to it."""
+
+    tenant: str
+    page_id: str
+    page_name: str
+    instagram_id: str | None
+    instagram_username: str | None
+    notify: str
+    connected_at: int
+
+    @property
+    def channels(self) -> tuple[Channel, ...]:
+        page = Channel(FACEBOOK, self.page_id, self.page_name)
+        if self.instagram_id is None:
+            return (page,)
+        return (Channel(INSTAGRAM, self.instagram_id, self.instagram_username or ""), page)
+
+
+@dataclass(frozen=True)
+class Medium:
+    """One picture of a post. source_url is the output it came as, url the copy that
+    contentgun-assets keeps for the post until expires_at."""
+
+    source_url: str
+    url: str
+    expires_at: int
+
+
+@dataclass(frozen=True)
+class Target:
+    """One channel of a post. committed_at is set right before the request that publishes: without
+    it nothing can be out."""
+
+    channel: str
+    status: str = SCHEDULED
+    container_id: str | None = None
+    committed_at: int | None = None
+    published_id: str | None = None
+    permalink: str | None = None
+    error: str | None = None
+    published_at: int | None = None
+    notified_at: int | None = None
+
+
+@dataclass(frozen=True)
+class Post:
+    id: str
+    tenant: str
+    text: str
+    publish_at: int
+    created_at: int
+    updated_at: int
+    media: tuple[Medium, ...]
+    targets: tuple[Target, ...]
+
+    @property
+    def title(self) -> str:
+        return self.text.partition("\n")[0].strip()
+
+    def target(self, channel: str) -> Target:
+        return next(target for target in self.targets if target.channel == channel)
+
+
+@dataclass(frozen=True)
+class Claim:
+    """One target of a post, to be worked on."""
+
+    post: Post
+    channel: str
+
+    @property
+    def target(self) -> Target:
+        return self.post.target(self.channel)
+
+
+class Store:
+    """The state of the service in one SQLite file: connections with their sealed tokens, feeds,
+    posts. The service and the admin commands open it side by side. Every call is synchronous, so
+    nothing on the event loop can come between a check and a write."""
+
+    def __init__(self, path: Path, vault: Vault):
+        self.path = path
+        self._vault = vault
+        self._lock: TextIO | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch(mode=0o600)
+            self._db = sqlite3.connect(path, timeout=BUSY_TIMEOUT_S, isolation_level=None)
+            self._db.row_factory = sqlite3.Row
+            self._db.execute("PRAGMA journal_mode = WAL")
+            # NORMAL may lose the last commits in a power cut, and with them the marker that a
+            # post is on its way.
+            self._db.execute("PRAGMA synchronous = FULL")
+            self._db.execute("PRAGMA foreign_keys = ON")
+            self._migrate()
+        except (OSError, sqlite3.Error) as exc:
+            raise RuntimeError(f"{path}: The database cannot be opened: {exc}.") from None
+
+    def close(self) -> None:
+        self._db.close()
+        if self._lock is not None:
+            self._lock.close()
+
+    def hold(self) -> None:
+        """Makes this the only service on the database. A second one would take what the first is
+        publishing for the leftovers of a crash, and publish it again."""
+        self._lock = self.path.with_name(LOCK_FILE).open("w")
+        try:
+            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RuntimeError(
+                f"{self.path}: Another service uses this database. Run one process only."
+            ) from None
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        if self._db.in_transaction:
+            yield
+            return
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self._db.execute("COMMIT")
+        except BaseException:
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
+            raise
+
+    def _version(self) -> int:
+        return self._db.execute("PRAGMA user_version").fetchone()[0]
+
+    def _migrate(self) -> None:
+        if self._version() == len(MIGRATIONS):
+            return
+        with self._transaction():
+            # Read again under the lock: an admin command may have migrated in between.
+            version = self._version()
+            if version > len(MIGRATIONS):
+                raise RuntimeError(
+                    f"{self.path}: The database has version {version} of the schema, and this "
+                    f"service knows {len(MIGRATIONS)}. A newer service has used it."
+                )
+            for number, statements in enumerate(MIGRATIONS[version:], start=version + 1):
+                for statement in statements:
+                    self._db.execute(statement)
+                self._db.execute(f"PRAGMA user_version = {number}")
+
+    def connect(self, connection: Connection, token: str) -> None:
+        """Stores the connection of a tenant in place of the one it had."""
+        sealed = self._vault.seal(connection.tenant, token)
+        with self._transaction():
+            self._db.execute(
+                """INSERT INTO connections (
+                    tenant, page_id, page_name, instagram_id, instagram_username, token, notify,
+                    connected_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (tenant) DO UPDATE SET
+                    page_id = excluded.page_id,
+                    page_name = excluded.page_name,
+                    instagram_id = excluded.instagram_id,
+                    instagram_username = excluded.instagram_username,
+                    token = excluded.token,
+                    notify = excluded.notify,
+                    connected_at = excluded.connected_at""",
+                (
+                    connection.tenant,
+                    connection.page_id,
+                    connection.page_name,
+                    connection.instagram_id,
+                    connection.instagram_username,
+                    sealed,
+                    connection.notify,
+                    connection.connected_at,
+                ),
+            )
+
+    def disconnect(self, tenant: str) -> bool:
+        """Deletes the connection of a tenant and its token. False if there was none."""
+        with self._transaction():
+            deleted = self._db.execute("DELETE FROM connections WHERE tenant = ?", (tenant,))
+        return deleted.rowcount > 0
+
+    def connection(self, tenant: str) -> Connection | None:
+        row = self._db.execute("SELECT * FROM connections WHERE tenant = ?", (tenant,)).fetchone()
+        return None if row is None else _row_as(Connection, row)
+
+    def connections(self) -> list[Connection]:
+        rows = self._db.execute("SELECT * FROM connections ORDER BY tenant").fetchall()
+        return [_row_as(Connection, row) for row in rows]
+
+    def token(self, tenant: str) -> str | None:
+        row = self._db.execute(
+            "SELECT token FROM connections WHERE tenant = ?", (tenant,)
+        ).fetchone()
+        return None if row is None else self._vault.open(tenant, row["token"])
+
+    def check_tokens(self) -> None:
+        """Every stored token opens with the TOKEN_KEY of the service, or the start stops: a wrong
+        key would otherwise show when the first scheduled post fails."""
+        for connection in self.connections():
+            try:
+                self.token(connection.tenant)
+            except SealError as exc:
+                raise RuntimeError(
+                    f"{exc} TOKEN_KEY is not the one it was stored with. Set that one, or "
+                    "connect the tenant again."
+                ) from None
+
+    def scheduled_posts(self, tenant: str) -> int:
+        row = self._db.execute(
+            """SELECT COUNT(DISTINCT posts.id) AS waiting
+            FROM posts JOIN targets ON targets.post_id = posts.id
+            WHERE posts.tenant = ? AND targets.status = 'scheduled'""",
+            (tenant,),
+        ).fetchone()
+        return row["waiting"]
+
+    def feed_token(self, tenant: str, *, rotate: bool = False) -> str:
+        """The secret part of the calendar URL of a tenant, made when it is first asked for."""
+        with self._transaction():
+            row = self._db.execute("SELECT token FROM feeds WHERE tenant = ?", (tenant,)).fetchone()
+            if row is not None and not rotate:
+                return row["token"]
+            token = secrets.token_urlsafe(24)
+            self._db.execute(
+                """INSERT INTO feeds (tenant, token) VALUES (?, ?)
+                ON CONFLICT (tenant) DO UPDATE SET token = excluded.token""",
+                (tenant, token),
+            )
+        return token
+
+    def tenant_of_feed(self, token: str) -> str | None:
+        row = self._db.execute("SELECT tenant FROM feeds WHERE token = ?", (token,)).fetchone()
+        return None if row is None else row["tenant"]
+
+    def add_post(self, post: Post, same_since: int) -> str | None:
+        """Stores a new post, unless it would double one that the tenant has created after
+        same_since. Then the id of that one comes back."""
+        with self._transaction():
+            for other in self._posts(
+                "tenant = ? AND text = ? AND created_at > ?", post.tenant, post.text, same_since
+            ):
+                if _doubles(post, other):
+                    return other.id
+            self._db.execute(
+                """INSERT INTO posts (id, tenant, text, publish_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    post.id,
+                    post.tenant,
+                    post.text,
+                    post.publish_at,
+                    post.created_at,
+                    post.updated_at,
+                ),
+            )
+            self._add_parts(post)
+        return None
+
+    def replace_post(self, before: Post, after: Post) -> bool:
+        """Stores after in place of before. False if before is no longer what is stored."""
+        with self._transaction():
+            if self._posts("id = ?", before.id) != [before]:
+                return False
+            self._db.execute(
+                "UPDATE posts SET text = ?, publish_at = ?, updated_at = ? WHERE id = ?",
+                (after.text, after.publish_at, after.updated_at, after.id),
+            )
+            self._db.execute("DELETE FROM post_media WHERE post_id = ?", (after.id,))
+            self._db.execute("DELETE FROM targets WHERE post_id = ?", (after.id,))
+            self._add_parts(after)
+        return True
+
+    def _add_parts(self, post: Post) -> None:
+        self._db.executemany(
+            """INSERT INTO post_media (post_id, position, source_url, url, expires_at)
+            VALUES (?, ?, ?, ?, ?)""",
+            [
+                (post.id, position, medium.source_url, medium.url, medium.expires_at)
+                for position, medium in enumerate(post.media, start=1)
+            ],
+        )
+        self._db.executemany(
+            "INSERT INTO targets (post_id, channel, status) VALUES (?, ?, ?)",
+            [(post.id, target.channel, target.status) for target in post.targets],
+        )
+
+    def post(self, tenant: str, post_id: str) -> Post | None:
+        posts = self._posts("tenant = ? AND id = ?", tenant, post_id)
+        return posts[0] if posts else None
+
+    def posts(
+        self,
+        tenant: str,
+        *,
+        since: int | None = None,
+        until: int | None = None,
+        status: str | None = None,
+    ) -> list[Post]:
+        """The posts of a tenant by the time they are due, from since up to but not including
+        until, and with a status those that have it on at least one channel."""
+        conditions, values = ["tenant = ?"], [tenant]
+        if since is not None:
+            conditions.append("publish_at >= ?")
+            values.append(since)
+        if until is not None:
+            conditions.append("publish_at < ?")
+            values.append(until)
+        if status is not None:
+            conditions.append(
+                """EXISTS (SELECT 1 FROM targets
+                WHERE targets.post_id = posts.id AND targets.status = ?)"""
+            )
+            values.append(status)
+        return self._posts(" AND ".join(conditions), *values)
+
+    def _posts(self, condition: str, *values: object) -> list[Post]:
+        """The posts that meet a condition on their table, with their media and targets."""
+        chosen = f"SELECT id FROM posts WHERE {condition}"
+        media, targets = defaultdict(list), defaultdict(list)
+        for row in self._db.execute(
+            f"SELECT * FROM post_media WHERE post_id IN ({chosen}) ORDER BY position", values
+        ):
+            media[row["post_id"]].append(_row_as(Medium, row))
+        for row in self._db.execute(f"SELECT * FROM targets WHERE post_id IN ({chosen})", values):
+            targets[row["post_id"]].append(_row_as(Target, row))
+        rows = self._db.execute(
+            f"SELECT * FROM posts WHERE {condition} ORDER BY publish_at, created_at, id", values
+        ).fetchall()
+        return [
+            Post(
+                **{name: row[name] for name in row.keys()},
+                media=tuple(media[row["id"]]),
+                targets=tuple(
+                    sorted(targets[row["id"]], key=lambda target: CHANNELS.index(target.channel))
+                ),
+            )
+            for row in rows
+        ]
+
+    def claim_due(self, now: int) -> list[Claim]:
+        """The scheduled targets whose time has come. They are set to publishing on the way, so
+        that nobody takes one twice."""
+        with self._transaction():
+            due = self._claims("targets.status = 'scheduled' AND posts.publish_at <= ?", now)
+            for claim in due:
+                self.update_target(claim, now, status=PUBLISHING)
+        return due
+
+    def release(self) -> int:
+        """Puts the targets back that were taken, but not sent, before the service stopped."""
+        with self._transaction():
+            released = self._db.execute(
+                """UPDATE targets SET status = 'scheduled'
+                WHERE status = 'publishing' AND committed_at IS NULL"""
+            )
+        return released.rowcount
+
+    def in_doubt(self) -> list[Claim]:
+        """The targets that were sent, but whose outcome was not stored before the service
+        stopped."""
+        return self._claims("targets.status = 'publishing' AND targets.committed_at IS NOT NULL")
+
+    def untold(self) -> list[Claim]:
+        """The targets that did not work out and that nobody was told about."""
+        return self._claims(
+            "targets.status IN ('failed', 'unknown') AND targets.notified_at IS NULL"
+        )
+
+    def _claims(self, condition: str, *values: object) -> list[Claim]:
+        rows = self._db.execute(
+            f"""SELECT targets.post_id, targets.channel
+            FROM targets JOIN posts ON posts.id = targets.post_id
+            WHERE {condition} ORDER BY posts.publish_at, posts.id, targets.channel""",
+            values,
+        ).fetchall()
+        posts = {post_id: self._posts("id = ?", post_id)[0] for post_id, _ in rows}
+        return [Claim(posts[post_id], channel) for post_id, channel in rows]
+
+    def update_target(self, claim: Claim, now: int, **values: object) -> None:
+        """Sets columns of one target and marks its post as changed."""
+        columns = ", ".join(f"{name} = ?" for name in values)
+        with self._transaction():
+            self._db.execute(
+                f"UPDATE targets SET {columns} WHERE post_id = ? AND channel = ?",
+                (*values.values(), claim.post.id, claim.channel),
+            )
+            self._db.execute("UPDATE posts SET updated_at = ? WHERE id = ?", (now, claim.post.id))
+
+    def backup(self, target: Path) -> None:
+        """Copies the database into a file of its own while the service writes to it. An older
+        copy is replaced only once the new one is complete."""
+        live = {self.path.with_name(f"{self.path.name}{suffix}").resolve() for suffix in SIDE_FILES}
+        if target.resolve() in live:
+            raise RuntimeError(f"{target} is the database itself. Name another file.")
+        try:
+            with tempfile.TemporaryDirectory(dir=target.parent, prefix=".backup-") as folder:
+                copy = Path(folder) / DATABASE
+                self._db.execute("VACUUM INTO ?", (str(copy),))
+                copy.chmod(0o600)
+                os.replace(copy, target)
+        except (OSError, sqlite3.Error) as exc:
+            raise RuntimeError(f"{target}: The backup cannot be written: {exc}.") from None
+
+
+def _row_as(kind: type, row: sqlite3.Row):
+    return kind(**{name: row[name] for name in kind.__dataclass_fields__})
+
+
+def _doubles(post: Post, other: Post) -> bool:
+    """Whether a post with the same text would show the same pictures on one channel twice. What
+    failed or was cancelled shows nothing."""
+    shown = {target.channel for target in other.targets if target.status not in (FAILED, CANCELLED)}
+    return any(target.channel in shown for target in post.targets) and (
+        [medium.source_url for medium in post.media]
+        == [medium.source_url for medium in other.media]
+    )
+
+
+def open_store(config: Settings) -> Store:
+    return Store(config.data_dir / DATABASE, Vault(config.token_key))

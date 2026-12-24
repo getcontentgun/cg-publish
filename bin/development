@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+#
+# Starts the service for local testing, after checking what the app would otherwise fail on: the
+# virtualenv, the dependencies, .env, the keys, the tenants and their stored tokens, and a free
+# port. Runs uvicorn in the foreground, so Ctrl-C stops it.
+#
+# Usage: bin/development [extra uvicorn arguments]
+#        bin/development --check          # run the checks only
+#        HOST=0.0.0.0 PORT=8051 RELOAD=0 bin/development
+
+set -euo pipefail
+
+readonly script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly project_dir="$(dirname "${script_dir}")"
+readonly venv_dir="${project_dir}/.venv"
+readonly python="${venv_dir}/bin/python"
+readonly host="${HOST:-127.0.0.1}"
+readonly port="${PORT:-8050}"
+readonly reload="${RELOAD:-1}"
+
+checks_only=0
+if [[ "${1:-}" == "--check" ]]; then
+    checks_only=1
+    shift
+fi
+
+cd "${project_dir}"
+
+report() {
+    printf '  %-10s %s\n' "$1" "$2"
+}
+
+fail() {
+    echo "${1}" >&2
+    shift
+    for line in "$@"; do
+        echo "    ${line}" >&2
+    done
+    exit 1
+}
+
+echo "contentgun-publish"
+
+if [[ ! -x "${python}" ]]; then
+    fail "No virtualenv at ${venv_dir}." \
+        "python3 -m venv .venv" \
+        ".venv/bin/pip install -r requirements-dev.txt"
+fi
+report "python" "$("${python}" -c 'import platform; print(platform.python_version())')"
+
+missing="$("${python}" - <<'PY'
+import importlib.util
+
+names = ("fastapi", "uvicorn", "pydantic_settings", "httpx", "cryptography")
+print(" ".join(name for name in names if importlib.util.find_spec(name) is None))
+PY
+)"
+if [[ -n "${missing}" ]]; then
+    fail "Missing dependencies: ${missing}." ".venv/bin/pip install -r requirements-dev.txt"
+fi
+
+if [[ ! -f "${project_dir}/.env" ]]; then
+    fail ".env is missing." \
+        "cp .env.example .env" \
+        "then set API_KEYS and TOKEN_KEY, each to its own result of: openssl rand -hex 32," \
+        "and ASSETS_KEEP_KEY to the KEEP_KEY of the contentgun-assets at ASSETS_BASE_URL"
+fi
+
+if ! state="$("${python}" - <<'PY'
+import sys
+
+from app.config import check, settings
+from app.store import DATABASE, open_store
+from app.tenants import open_tenants
+
+connected = []
+try:
+    check(settings)
+    tenants = open_tenants(settings)
+    if (settings.data_dir / DATABASE).exists():
+        store = open_store(settings)
+        store.check_tokens()
+        connected = [connection.tenant for connection in store.connections()]
+        store.close()
+except RuntimeError as error:
+    sys.exit(str(error))
+print(f"{', '.join(tenants.names)}; publishing on for {', '.join(tenants.enabled) or 'none'}")
+print(", ".join(connected) or "none, connect one with .venv/bin/python -m app.admin connect")
+print(settings.data_dir)
+print(settings.graph_api_version)
+print(f"{settings.assets_base_url}, media under {settings.public_files_url}")
+print(settings.smtp_host.strip() if settings.mail == "smtp" else "none goes out, MAIL=console")
+PY
+)"; then
+    exit 1
+fi
+report "tenants" "$(sed -n '1p' <<<"${state}")"
+report "connected" "$(sed -n '2p' <<<"${state}")"
+report "data" "$(sed -n '3p' <<<"${state}")"
+report "graph" "$(sed -n '4p' <<<"${state}")"
+report "assets" "$(sed -n '5p' <<<"${state}")"
+report "mail" "$(sed -n '6p' <<<"${state}")"
+
+if command -v lsof >/dev/null 2>&1; then
+    listeners="$(lsof -ti "tcp:${port}" -sTCP:LISTEN || true)"
+    if [[ -n "${listeners}" ]]; then
+        fail "Port ${port} is already in use by PID $(echo "${listeners}" | tr '\n' ' ')." \
+            "Stop that process, or use another port: PORT=8051 bin/development"
+    fi
+fi
+report "port" "${port} free"
+
+echo
+report "service" "http://${host}:${port}"
+report "tests" "bin/test"
+echo
+
+if [[ "${checks_only}" -eq 1 ]]; then
+    exit 0
+fi
+
+uvicorn_args=(--factory app.main:create_app --host "${host}" --port "${port}")
+if [[ "${reload}" != "0" ]]; then
+    uvicorn_args+=(--reload --reload-dir "${project_dir}/app")
+fi
+
+exec "${python}" -m uvicorn "${uvicorn_args[@]}" "$@"

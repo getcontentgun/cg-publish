@@ -1,0 +1,245 @@
+import sqlite3
+import stat
+
+import pytest
+
+from app import store as store_module
+from app.crypto import SealError, Vault
+from app.store import MIGRATIONS, Channel, Store
+from tests.conftest import HOUR, NOW, TOKEN_KEY, connection_of, post_of
+from tests.fake_graph import INSTAGRAM_ID, PAGE_ID, TOKEN
+
+
+@pytest.fixture
+def path(tmp_path):
+    return tmp_path / "data" / "publish.sqlite3"
+
+
+@pytest.fixture
+def store(path):
+    opened = Store(path, Vault(TOKEN_KEY))
+    yield opened
+    opened.close()
+
+
+def add_post(store, post_id, tenant, **targets):
+    database = sqlite3.connect(store.path)
+    with database:
+        database.execute("INSERT INTO posts VALUES (?, ?, 'Text', 1, 1, 1)", (post_id, tenant))
+        database.executemany(
+            "INSERT INTO targets (post_id, channel, status) VALUES (?, ?, ?)",
+            [(post_id, channel, status) for channel, status in targets.items()],
+        )
+    database.close()
+
+
+def test_a_connection_comes_back_with_its_channels(store):
+    store.connect(connection_of("acme"), TOKEN)
+    connection = store.connection("acme")
+    assert connection == connection_of("acme")
+    assert connection.channels == (
+        Channel("instagram", INSTAGRAM_ID, "acme"),
+        Channel("facebook", PAGE_ID, "Acme GmbH"),
+    )
+    assert store.token("acme") == TOKEN
+    assert TOKEN not in repr(connection)
+
+
+def test_a_page_without_instagram_has_one_channel(store):
+    store.connect(connection_of("acme", instagram_id=None, instagram_username=None), TOKEN)
+    assert [channel.channel for channel in store.connection("acme").channels] == ["facebook"]
+
+
+def test_connecting_again_replaces_the_connection(store):
+    store.connect(connection_of("acme"), TOKEN)
+    store.connect(connection_of("acme", page_id="42", notify="new@acme.example"), "another-token")
+    assert store.connections() == [connection_of("acme", page_id="42", notify="new@acme.example")]
+    assert store.token("acme") == "another-token"
+
+
+def test_disconnecting_deletes_the_connection_of_that_tenant(store):
+    store.connect(connection_of("acme"), TOKEN)
+    store.connect(connection_of("studio"), TOKEN)
+    assert store.disconnect("acme") is True
+    assert store.disconnect("acme") is False
+    assert (store.connection("acme"), store.token("acme")) == (None, None)
+    assert [connection.tenant for connection in store.connections()] == ["studio"]
+
+
+def test_no_file_holds_the_token_in_plain_text(store, path):
+    store.connect(connection_of("acme"), TOKEN)
+    files = list(path.parent.iterdir())
+    assert {file.name for file in files} >= {"publish.sqlite3", "publish.sqlite3-wal"}
+    assert not any(TOKEN.encode() in file.read_bytes() for file in files)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_the_same_token_is_sealed_differently_every_time():
+    vault = Vault(TOKEN_KEY)
+    assert vault.seal("acme", TOKEN) != vault.seal("acme", TOKEN)
+
+
+def test_a_sealed_token_opens_for_its_own_tenant_only(store, path):
+    store.connect(connection_of("acme"), TOKEN)
+    store.connect(connection_of("studio"), "token-of-the-studio")
+    database = sqlite3.connect(path)
+    with database:
+        database.execute(
+            """UPDATE connections SET token =
+            (SELECT token FROM connections WHERE tenant = 'acme') WHERE tenant = 'studio'"""
+        )
+    database.close()
+    with pytest.raises(SealError, match="tenant 'studio' does not open"):
+        store.token("studio")
+
+
+@pytest.mark.parametrize("sealed", ["", "AAAA", "no base64!", "ä"])
+def test_a_damaged_token_is_told_apart_from_a_crash(sealed):
+    with pytest.raises(SealError):
+        Vault(TOKEN_KEY).open("acme", sealed)
+
+
+def test_another_token_key_stops_the_start_and_names_the_tenant(store, path):
+    store.check_tokens()
+    store.connect(connection_of("acme"), TOKEN)
+    store.check_tokens()
+    other = Store(path, Vault("another-key-of-at-least-32-characters"))
+    with pytest.raises(RuntimeError, match="'acme' does not open. TOKEN_KEY is not the one"):
+        other.check_tokens()
+    other.close()
+
+
+def test_the_service_sees_what_an_admin_command_changes(store, path):
+    admin = Store(path, Vault(TOKEN_KEY))
+    admin.connect(connection_of("acme"), TOKEN)
+    admin.close()
+    assert store.token("acme") == TOKEN
+
+
+def test_the_schema_is_made_once(store, path):
+    store.connect(connection_of("acme"), TOKEN)
+    store.close()
+    again = Store(path, Vault(TOKEN_KEY))
+    assert again.connection("acme") == connection_of("acme")
+    again.close()
+
+
+def test_a_migration_that_fails_leaves_the_schema_as_it_was(store, path, monkeypatch):
+    broken = (*MIGRATIONS, ("CREATE TABLE extra (id TEXT)", "CREATE TABLE posts (id TEXT)"))
+    monkeypatch.setattr(store_module, "MIGRATIONS", broken)
+    with pytest.raises(RuntimeError, match="cannot be opened: table posts already exists"):
+        Store(path, Vault(TOKEN_KEY))
+    monkeypatch.undo()
+    again = Store(path, Vault(TOKEN_KEY))
+    database = sqlite3.connect(path)
+    assert database.execute("PRAGMA user_version").fetchone() == (len(MIGRATIONS),)
+    assert not database.execute("SELECT 1 FROM sqlite_master WHERE name = 'extra'").fetchall()
+    database.close()
+    again.close()
+
+
+def test_the_database_of_a_newer_service_stops_the_start(store, path):
+    database = sqlite3.connect(path)
+    database.execute(f"PRAGMA user_version = {len(MIGRATIONS) + 1}")
+    database.close()
+    with pytest.raises(RuntimeError, match="A newer service has used it"):
+        Store(path, Vault(TOKEN_KEY))
+
+
+def test_a_file_that_is_no_database_stops_the_start(path):
+    path.parent.mkdir()
+    path.write_text("This is no database, but a text that is long enough to be read as one.")
+    with pytest.raises(RuntimeError, match="The database cannot be opened"):
+        Store(path, Vault(TOKEN_KEY))
+
+
+def test_scheduled_posts_count_once_however_many_channels_they_have(store):
+    add_post(store, "po_1", "acme", instagram="scheduled", facebook="scheduled")
+    add_post(store, "po_2", "acme", instagram="published", facebook="scheduled")
+    add_post(store, "po_3", "acme", instagram="cancelled")
+    add_post(store, "po_4", "studio", instagram="scheduled")
+    assert store.scheduled_posts("acme") == 2
+
+
+def pairs(claims):
+    return [(claim.post.id, claim.channel) for claim in claims]
+
+
+def test_what_is_due_is_taken_once_and_in_order(store):
+    store.add_post(post_of("po_1", publish_at=NOW), NOW)
+    store.add_post(post_of("po_2", publish_at=NOW - 60, channels=["facebook"]), NOW)
+    store.add_post(post_of("po_3", publish_at=NOW + 1), NOW)
+    due = [("po_2", "facebook"), ("po_1", "facebook"), ("po_1", "instagram")]
+    assert pairs(store.claim_due(NOW)) == due
+    assert store.claim_due(NOW) == []
+    assert {target.status for target in store.post("acme", "po_1").targets} == {"publishing"}
+    assert store.post("acme", "po_1").updated_at == NOW
+    assert store.post("acme", "po_3") == post_of("po_3", publish_at=NOW + 1)
+
+
+def test_only_a_target_that_was_not_sent_is_put_back(store):
+    store.add_post(post_of(), NOW)
+    facebook, instagram = store.claim_due(NOW)
+    store.update_target(facebook, NOW, committed_at=NOW)
+    assert store.release() == 1
+    assert pairs(store.in_doubt()) == [("po_1", "facebook")]
+    assert pairs(store.claim_due(NOW + HOUR)) == [("po_1", "instagram")]
+
+
+def test_a_feed_token_stays_until_it_is_rotated(store):
+    first = store.feed_token("acme")
+    assert len(first) >= 32
+    assert store.feed_token("acme") == first
+    assert store.feed_token("studio") != first
+    rotated = store.feed_token("acme", rotate=True)
+    assert rotated != first
+    assert store.feed_token("acme") == rotated
+
+
+def test_a_backup_is_one_file_that_opens_on_its_own(store, tmp_path):
+    store.connect(connection_of("acme"), TOKEN)
+    folder = tmp_path / "backup"
+    folder.mkdir()
+    target = folder / "publish.sqlite3"
+    store.backup(target)
+    assert list(folder.iterdir()) == [target]
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    database = sqlite3.connect(target)
+    assert database.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+    database.close()
+    copy = Store(target, Vault(TOKEN_KEY))
+    assert copy.token("acme") == TOKEN
+    copy.close()
+
+
+def test_a_backup_replaces_an_older_one(store, tmp_path):
+    target = tmp_path / "backup.sqlite3"
+    store.backup(target)
+    store.connect(connection_of("acme"), TOKEN)
+    store.backup(target)
+    copy = Store(target, Vault(TOKEN_KEY))
+    assert copy.connection("acme") is not None
+    copy.close()
+
+
+@pytest.mark.parametrize("name", ["publish.sqlite3", "publish.sqlite3-wal", "publish.sqlite3-shm"])
+def test_a_backup_never_replaces_the_database_itself(store, path, name):
+    store.connect(connection_of("acme"), TOKEN)
+    with pytest.raises(RuntimeError, match="is the database itself"):
+        store.backup(path.parent / ".." / "data" / name)
+    assert store.token("acme") == TOKEN
+
+
+def test_a_backup_that_fails_says_so_and_keeps_the_older_one(store, tmp_path):
+    with pytest.raises(RuntimeError, match="The backup cannot be written"):
+        store.backup(tmp_path / "missing" / "backup.sqlite3")
+
+    folder = tmp_path / "backup"
+    folder.mkdir()
+    target = folder / "publish.sqlite3"
+    target.write_text("the older copy")
+    store.close()
+    with pytest.raises(RuntimeError, match="The backup cannot be written"):
+        store.backup(target)
+    assert list(folder.iterdir()) == [target]
+    assert target.read_text() == "the older copy"
