@@ -23,7 +23,8 @@ class Settings(BaseSettings):
     data_dir: Path = ROOT_DIR / "data"
     graph_api_version: str = Field(default="v27.0", pattern=r"^v[0-9]+\.[0-9]+$")
     late_tolerance_minutes: int = Field(default=60, ge=1)
-    max_schedule_days: int = Field(default=180, ge=1)
+    # contentgun-assets keeps a file 199 days at most, and Posts asks for 7 days after the post.
+    max_schedule_days: int = Field(default=180, ge=1, le=192)
     mail: Literal["smtp", "console"] = "smtp"
     mail_from: str = ""
     smtp_host: str = ""

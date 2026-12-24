@@ -128,7 +128,7 @@ Settings come from the environment, and locally from `.env`.
 | `DATA_DIR` | `./data` | Where the database lies, on a local disk; `/data` in the image |
 | `GRAPH_API_VERSION` | `v27.0` | Version of the Graph API |
 | `LATE_TOLERANCE_MINUTES` | `60` | How late a post may still go out when the service was down |
-| `MAX_SCHEDULE_DAYS` | `180` | How far ahead a post can be planned. The storage of `contentgun-assets` has to keep `posts/` at least 7 days longer |
+| `MAX_SCHEDULE_DAYS` | `180` | How far ahead a post can be planned, at most `192`: `contentgun-assets` keeps an image for 199 days at most, and a post needs it until 7 days after it is due |
 | `MAIL` | `smtp` | `console` writes a line to the log in place of every mail |
 | `MAIL_FROM` | | Sender of the mails, such as `ContentGun <login@contentgun.de>`. Required with `smtp` |
 | `SMTP_HOST` | | Mail server. Required with `smtp`, empty with `console` |
@@ -151,9 +151,9 @@ publish = true
 ```
 
 Every other key is left to `contentgun-assets`, which refuses keys it does not know: `publish` needs
-a version of it that knows the key, see [CLAUDE.md](CLAUDE.md). The service reads the file again when
-it changes, and keeps what it read before when the new file is invalid. A tenant without
-`publish = true` gets `403` on every route.
+version 0.7.0 of it or a later one, and so does this service, which has it keep the images of a post.
+The service reads the file again when it changes, and keeps what it read before when the new file is
+invalid. A tenant without `publish = true` gets `403` on every route.
 
 ## Image
 

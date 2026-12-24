@@ -135,6 +135,7 @@ def test_a_missing_or_wrong_setting_stops_the_start(tmp_path, changes, message):
         {"graph_api_version": "v27.0/me"},
         {"late_tolerance_minutes": "0"},
         {"max_schedule_days": "-1"},
+        {"max_schedule_days": "193"},
         {"mail": "sendmail"},
         {"smtp_port": "70000"},
         {"smtp_security": "none"},

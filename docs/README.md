@@ -71,7 +71,7 @@ The answer is `201` with the post:
   "id": "po_8oZ…",
   "text": "Three ideas for January\n\nWhich one do you start with?",
   "publish_at": "2027-01-10T17:00:00Z",
-  "media": ["https://files.contentgun.de/p/acme/Yb…/card_4x5_1a2b3c4d.png"],
+  "media": ["https://files.contentgun.de/p/acme/Xk…/card_4x5_1a2b3c4d.png"],
   "targets": [
     {"channel": "instagram", "status": "scheduled", "published_at": null, "published_id": null,
      "permalink": null, "error": null},
