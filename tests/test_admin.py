@@ -1,14 +1,13 @@
 import getpass
 import io
 import re
-import sqlite3
 
 import pytest
 
 from app import admin
 from app.crypto import Vault
 from app.store import Store
-from tests.conftest import TOKEN_KEY, connection_of, settings_for
+from tests.conftest import NOW, TOKEN_KEY, connection_of, post_of, settings_for
 from tests.fake_graph import INSTAGRAM_ID, PAGE_ID, TOKEN, failure
 
 pytestmark = pytest.mark.usefixtures("no_delays")
@@ -32,17 +31,6 @@ def run(config, capsys, monkeypatch):
         return code, output.out, output.err
 
     return command
-
-
-def schedule(store, post_id, tenant):
-    database = sqlite3.connect(store.path)
-    with database:
-        database.execute("INSERT INTO posts VALUES (?, ?, 'Text', 1, 1, 1)", (post_id, tenant))
-        database.execute(
-            "INSERT INTO targets (post_id, channel, status) VALUES (?, 'facebook', 'scheduled')",
-            (post_id,),
-        )
-    database.close()
 
 
 def test_connect_checks_the_token_and_stores_both_accounts(run, store, fake):
@@ -76,7 +64,7 @@ def test_connect_says_when_publishing_is_off(run, fake):
 def test_connect_says_when_scheduled_posts_change_their_account(run, store, fake, before, told):
     if before is not None:
         store.connect(connection_of("acme", page_id=before), "old-token")
-    schedule(store, "po_1", "acme")
+    store.add_post(post_of("po_1"), NOW)
     code, out, _ = run(*CONNECT, stdin=TOKEN)
     assert code == 0
     assert ("1 scheduled post of acme will go to these accounts" in out) is told
@@ -154,8 +142,8 @@ def test_list_shows_every_tenant_that_is_connected_or_switched_on(run, store):
 
 def test_disconnect_deletes_the_token_and_warns_about_scheduled_posts(run, store):
     store.connect(connection_of("acme"), TOKEN)
-    schedule(store, "po_1", "acme")
-    schedule(store, "po_2", "acme")
+    store.add_post(post_of("po_1"), NOW)
+    store.add_post(post_of("po_2"), NOW)
     code, out, _ = run("disconnect", "acme")
     assert code == 0
     assert "2 scheduled posts of acme will fail" in out

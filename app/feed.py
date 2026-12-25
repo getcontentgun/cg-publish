@@ -61,7 +61,8 @@ def _state(target: Target) -> str:
 def _event(post: Post) -> Iterator[str]:
     states = "\n".join(_state(target) for target in post.targets)
     media = "\n".join(medium.url for medium in post.media)
-    description = "\n\n".join((post.text, states, media))
+    comment = [f"First comment: {post.first_comment}"] if post.first_comment else []
+    description = "\n\n".join((post.text, *comment, states, media))
     yield "BEGIN:VEVENT"
     yield f"UID:{post.id}"
     yield f"DTSTAMP:{_moment(post.updated_at)}"

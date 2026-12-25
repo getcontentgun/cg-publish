@@ -107,6 +107,48 @@ async def test_an_unknown_outcome_asks_to_look_at_the_account(tmp_path, server):
     assert "Please look at the account." in body
 
 
+async def test_a_post_that_is_out_in_part_tells_what_to_add(tmp_path, server):
+    target = Target(
+        "facebook",
+        status="published",
+        permalink="https://www.facebook.com/1",
+        label_error="Meta said no.",
+        comment_error="Meta did not answer in time.",
+    )
+    post = post_of(targets=(target,), first_comment="Read more", publish_at=WINTER)
+    notifier = Notifier(settings_for(tmp_path, **SMTP))
+    await notifier.tell(Claim(post, "facebook"), connection_of("acme"))
+    (message,) = server.messages
+    assert message["Subject"] == (
+        "ContentGun: Facebook-Post unvollständig / Facebook post incomplete"
+    )
+    german, english = message.get_content().split("--------------------")
+    assert "24.12.2026, 18:30 Uhr (Europe/Berlin)" in german
+    for line in (
+        "  Adresse:   https://www.facebook.com/1",
+        "  KI-Label: Meta said no.",
+        "  Erster Kommentar: Meta did not answer in time.",
+        "  Text des Kommentars: Read more",
+    ):
+        assert line in german.splitlines()
+    for line in (
+        "  Address: https://www.facebook.com/1",
+        "  AI label: Meta said no.",
+        "  First comment: Meta did not answer in time.",
+        "  Text of the comment: Read more",
+    ):
+        assert line in english.splitlines()
+
+
+async def test_a_post_that_is_out_in_part_leaves_out_what_worked(tmp_path, server):
+    target = Target("facebook", status="published", label_status="failed", label_error="No.")
+    post = post_of(targets=(target,), first_comment="Read more")
+    notifier = Notifier(settings_for(tmp_path, **SMTP))
+    await notifier.tell(Claim(post, "facebook"), connection_of("acme"))
+    body = server.messages[0].get_content()
+    assert "KI-Label: No." in body and "Kommentar" not in body
+
+
 @pytest.mark.parametrize(
     ("changes", "steps"),
     [

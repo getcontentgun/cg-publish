@@ -4,7 +4,17 @@ import httpx
 import pytest
 
 from app import meta
-from app.meta import Facebook, Graph, GraphError, Instagram, Page, as_page, read_page
+from app.meta import (
+    Content,
+    Facebook,
+    Graph,
+    GraphError,
+    Image,
+    Instagram,
+    Page,
+    as_page,
+    read_page,
+)
 from tests.fake_graph import INSTAGRAM_ID, PAGE_ID, PAGE_TOKEN, TOKEN, failure
 
 TEXT = "First line\n\nThe rest of the caption"
@@ -19,6 +29,10 @@ UNREACHED = httpx.ConnectError("no route")
 async def graph(fake):
     async with meta.new_client() as client:
         yield Graph(client, version="v27.0", token=TOKEN, sleep=fake.sleep)
+
+
+def content_of(urls=IMAGES, **fields):
+    return Content(TEXT, tuple(Image(url) for url in urls), **fields)
 
 
 def channel_of(name, graph):
@@ -39,7 +53,7 @@ async def test_a_page_can_be_without_an_instagram_account(graph, fake):
 
 async def test_as_the_page_every_request_has_the_token_of_the_page(graph, fake):
     facebook = Facebook(await as_page(graph, PAGE_ID), PAGE_ID)
-    published = await facebook.publish(await facebook.prepare(TEXT, IMAGES[:2]))
+    published = await facebook.publish(await facebook.prepare(content_of(IMAGES[:2])))
     await facebook.permalink(published)
     asked, *others = [call.request.headers["authorization"] for call in fake.calls]
     assert fake.kinds == ["access_token", "photos", "photos", "feed", "permalink_url"]
@@ -55,7 +69,7 @@ async def test_without_a_token_of_the_page_the_reason_is_told(graph, fake):
 
 async def test_an_instagram_image_is_prepared_and_then_published(graph, fake):
     instagram = Instagram(graph, INSTAGRAM_ID)
-    prepared = await instagram.prepare(TEXT, IMAGES[:1])
+    prepared = await instagram.prepare(content_of(IMAGES[:1]))
     assert fake.kinds == ["media", "status_code"]
     assert fake.calls[0].path == f"{INSTAGRAM_ID}/media"
     assert fake.calls[0].body == {"image_url": IMAGES[0], "caption": TEXT}
@@ -68,7 +82,7 @@ async def test_an_instagram_image_is_prepared_and_then_published(graph, fake):
 
 async def test_an_instagram_carousel_keeps_the_order_of_its_slides(graph, fake):
     fake.statuses["container-1"] = ["IN_PROGRESS", "IN_PROGRESS", "IN_PROGRESS", "FINISHED"]
-    prepared = await Instagram(graph, INSTAGRAM_ID).prepare(TEXT, IMAGES)
+    prepared = await Instagram(graph, INSTAGRAM_ID).prepare(content_of())
 
     *slides, carousel = fake.bodies("media")
     assert all(slide["is_carousel_item"] is True and "caption" not in slide for slide in slides)
@@ -81,7 +95,7 @@ async def test_an_instagram_carousel_keeps_the_order_of_its_slides(graph, fake):
 
 async def test_a_facebook_image_is_one_request(graph, fake):
     facebook = Facebook(graph, PAGE_ID)
-    prepared = await facebook.prepare(TEXT, IMAGES[:1])
+    prepared = await facebook.prepare(content_of(IMAGES[:1]))
     assert fake.calls == []
 
     assert await facebook.publish(prepared) == f"{PAGE_ID}_photo-1"
@@ -92,7 +106,7 @@ async def test_a_facebook_image_is_one_request(graph, fake):
 
 async def test_a_facebook_carousel_uploads_its_photos_unpublished_first(graph, fake):
     facebook = Facebook(graph, PAGE_ID)
-    prepared = await facebook.prepare(TEXT, IMAGES)
+    prepared = await facebook.prepare(content_of())
     assert fake.kinds == ["photos"] * len(IMAGES)
     assert all(body["published"] is False for body in fake.bodies("photos"))
 
@@ -104,8 +118,81 @@ async def test_a_facebook_carousel_uploads_its_photos_unpublished_first(graph, f
     assert [fake.images[photo["media_fbid"]] for photo in body["attached_media"]] == IMAGES
 
 
+@pytest.mark.parametrize("count", [1, 2])
+async def test_instagram_takes_every_field_before_it_publishes(graph, fake, count):
+    images = (Image(IMAGES[0], "One"), Image(IMAGES[1], "Two"))[:count]
+    fields = {"ai_generated": True, "collaborators": ("partner", "guest"), "place_id": "42"}
+    await Instagram(graph, INSTAGRAM_ID).prepare(Content(TEXT, images, **fields))
+    details = {
+        "caption": TEXT,
+        "is_ai_generated": True,
+        "collaborators": ["partner", "guest"],
+        "location_id": "42",
+    }
+    pictures = [{"image_url": image.url, "alt_text": image.alt_text} for image in images]
+    *slides, container = fake.bodies("media")
+    if count == 1:
+        assert (slides, container) == ([], pictures[0] | details)
+    else:
+        assert slides == [picture | {"is_carousel_item": True} for picture in pictures]
+        children = "container-1,container-2"
+        assert container == {"media_type": "CAROUSEL", "children": children} | details
+
+
+@pytest.mark.parametrize("count", [1, 2])
+async def test_facebook_gets_the_fields_it_has(graph, fake, count):
+    images = (Image(IMAGES[0], "Alt text"), Image(IMAGES[1]))[:count]
+    fields = {"ai_generated": True, "collaborators": ("partner",), "place_id": "42"}
+    facebook = Facebook(graph, PAGE_ID)
+    await facebook.publish(await facebook.prepare(Content(TEXT, images, **fields)))
+    photo, *others = fake.bodies("photos")
+    described = {"url": IMAGES[0], "alt_text_custom": "Alt text"}
+    if count == 1:
+        assert photo == described | {"caption": TEXT, "published": True, "place": "42"}
+        assert others == fake.bodies("feed") == []
+    else:
+        assert photo == described | {"published": False}
+        assert others == [{"url": IMAGES[1], "published": False}]
+        attached = [{"media_fbid": "photo-1"}, {"media_fbid": "photo-2"}]
+        assert fake.bodies("feed") == [{"message": TEXT, "attached_media": attached, "place": "42"}]
+
+
+async def test_facebook_gets_the_ai_label_as_a_change_that_is_repeated(graph, fake):
+    fake.answer("edit", failure(500, 2), LOST)
+    await Facebook(graph, PAGE_ID).label("page_post")
+    assert [(call.kind, call.path) for call in fake.calls] == [("edit", "page_post")] * 3
+    assert fake.calls[-1].body == {"is_ai_generated": True}
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        (httpx.Response(200, json={"success": False}), "Meta did not make the change."),
+        (failure(400, 100, "This content cannot be edited"), "This content cannot be edited."),
+    ],
+)
+async def test_a_label_that_was_not_taken_is_no_success(graph, fake, answer, message):
+    fake.answer("edit", answer)
+    with pytest.raises(GraphError) as caught:
+        await Facebook(graph, PAGE_ID).label("page_post")
+    assert caught.value.message.endswith(message)
+    assert fake.kinds == ["edit"]
+
+
+@pytest.mark.parametrize("name", ["instagram", "facebook"])
+@pytest.mark.parametrize("answer", [LOST, UNREACHED, failure(500, 2), failure(400, 100)])
+async def test_a_comment_is_sent_once(graph, fake, name, answer):
+    channel = channel_of(name, graph)
+    await channel.comment("post-1", "Read more")
+    fake.answer("comments", answer)
+    with pytest.raises(GraphError):
+        await channel.comment("post-2", "Read more")
+    assert [call.path for call in fake.calls] == ["post-1/comments", "post-2/comments"]
+    assert fake.bodies("comments") == [{"message": "Read more"}] * 2
+
+
 async def test_a_carousel_sends_at_most_four_slides_at_a_time(graph, fake):
-    await Facebook(graph, PAGE_ID).prepare(TEXT, IMAGES * 3)
+    await Facebook(graph, PAGE_ID).prepare(content_of(IMAGES * 3))
     assert fake.most_at_once == 4
 
 
@@ -115,7 +202,7 @@ async def test_the_token_is_in_the_header_and_nowhere_else(graph, fake, caplog, 
     channel = channel_of(name, graph)
     await read_page(graph, PAGE_ID)
     fake.answer("media" if name == "instagram" else "photos", LOST)
-    published = await channel.publish(await channel.prepare(TEXT, IMAGES))
+    published = await channel.publish(await channel.prepare(content_of()))
     await channel.permalink(published)
     for call in fake.calls:
         assert call.request.headers["authorization"] == f"Bearer {TOKEN}"
@@ -130,7 +217,7 @@ async def test_the_token_is_in_the_header_and_nowhere_else(graph, fake, caplog, 
 
 async def test_a_container_is_asked_for_until_it_is_finished(graph, fake):
     fake.statuses["container-1"] = ["IN_PROGRESS", "IN_PROGRESS", "FINISHED"]
-    await Instagram(graph, INSTAGRAM_ID).prepare(TEXT, IMAGES[:1])
+    await Instagram(graph, INSTAGRAM_ID).prepare(content_of(IMAGES[:1]))
     assert fake.kinds == ["media", "status_code", "status_code", "status_code"]
     assert fake.slept == [1, 2]
 
@@ -138,7 +225,7 @@ async def test_a_container_is_asked_for_until_it_is_finished(graph, fake):
 async def test_a_container_that_never_finishes_is_given_up_after_five_minutes(graph, fake):
     fake.statuses["container-1"] = ["IN_PROGRESS"]
     with pytest.raises(GraphError, match="still processing the media after 5 minutes"):
-        await Instagram(graph, INSTAGRAM_ID).prepare(TEXT, IMAGES[:1])
+        await Instagram(graph, INSTAGRAM_ID).prepare(content_of(IMAGES[:1]))
     assert sum(fake.slept) == 300
 
 
@@ -156,7 +243,7 @@ async def test_a_container_that_never_finishes_is_given_up_after_five_minutes(gr
 async def test_a_container_that_fails_tells_why(graph, fake, status, message):
     fake.statuses["container-1"] = [status]
     with pytest.raises(GraphError) as caught:
-        await Instagram(graph, INSTAGRAM_ID).prepare(TEXT, IMAGES[:1])
+        await Instagram(graph, INSTAGRAM_ID).prepare(content_of(IMAGES[:1]))
     assert caught.value.message.endswith(message)
     assert fake.slept == []
 
@@ -164,7 +251,7 @@ async def test_a_container_that_fails_tells_why(graph, fake, status, message):
 async def test_what_is_invisible_is_repeated_when_meta_fails(graph, fake):
     fake.answer("media", failure(500, 2), LOST, UNREACHED)
     fake.answer("status_code", failure(503, None))
-    await Instagram(graph, INSTAGRAM_ID).prepare(TEXT, IMAGES[:1])
+    await Instagram(graph, INSTAGRAM_ID).prepare(content_of(IMAGES[:1]))
     assert fake.kinds == ["media"] * 4 + ["status_code"] * 2
     assert fake.slept == [2, 10, 30, 2]
 
@@ -172,21 +259,21 @@ async def test_what_is_invisible_is_repeated_when_meta_fails(graph, fake):
 async def test_what_keeps_failing_is_given_up(graph, fake):
     fake.answer("photos", *[failure(500, 1)] * 10)
     with pytest.raises(GraphError, match="Slide 1: Meta failed"):
-        await Facebook(graph, PAGE_ID).prepare(TEXT, IMAGES[:2])
+        await Facebook(graph, PAGE_ID).prepare(content_of(IMAGES[:2]))
     assert max(fake.slept) == 30
 
 
 async def test_a_refusal_is_not_repeated(graph, fake):
     fake.answer("media", failure(400, 9004, error_subcode=2207052))
     with pytest.raises(GraphError):
-        await Instagram(graph, INSTAGRAM_ID).prepare(TEXT, IMAGES[:1])
+        await Instagram(graph, INSTAGRAM_ID).prepare(content_of(IMAGES[:1]))
     assert (fake.kinds, fake.slept) == (["media"], [])
 
 
 async def test_a_slide_that_fails_is_named_and_stops_the_others(graph, fake):
     fake.answer("photos", httpx.Response(200, json={"id": "photo-a"}), failure(message="No image"))
     with pytest.raises(GraphError) as caught:
-        await Facebook(graph, PAGE_ID).prepare(TEXT, IMAGES * 3)
+        await Facebook(graph, PAGE_ID).prepare(content_of(IMAGES * 3))
     expected = "Slide 2: Meta rejected the request (HTTP 400, code 100): No image."
     assert caught.value.message == expected
     assert len(fake.calls) < 18
@@ -210,7 +297,7 @@ async def test_a_slide_that_fails_is_named_and_stops_the_others(graph, fake):
 )
 async def test_the_request_that_publishes_is_never_sent_twice(graph, fake, name, count, answer):
     channel = channel_of(name, graph)
-    prepared = await channel.prepare(TEXT, IMAGES[:count])
+    prepared = await channel.prepare(content_of(IMAGES[:count]))
     fake.calls.clear()
     kind = prepared.path.rpartition("/")[2]
     fake.answer(kind, answer)
@@ -222,7 +309,7 @@ async def test_the_request_that_publishes_is_never_sent_twice(graph, fake, name,
 
 async def test_instagram_counts_as_published_when_the_container_says_so(graph, fake):
     instagram = Instagram(graph, INSTAGRAM_ID)
-    prepared = await instagram.prepare(TEXT, IMAGES[:1])
+    prepared = await instagram.prepare(content_of(IMAGES[:1]))
     fake.answer("media_publish", LOST)
     fake.answer("status_code", failure(500, 2))
     fake.statuses["container-1"] = ["FINISHED", "PUBLISHED"]
@@ -233,7 +320,7 @@ async def test_instagram_counts_as_published_when_the_container_says_so(graph, f
 
 async def test_after_a_clear_refusal_the_container_is_asked_once(graph, fake):
     instagram = Instagram(graph, INSTAGRAM_ID)
-    prepared = await instagram.prepare(TEXT, IMAGES[:1])
+    prepared = await instagram.prepare(content_of(IMAGES[:1]))
     fake.calls.clear()
     fake.answer("media_publish", failure(400, 9007, "The media is not ready"))
     with pytest.raises(GraphError, match="The media is not ready"):

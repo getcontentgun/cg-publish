@@ -2,11 +2,19 @@ import re
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic_core import PydanticCustomError
 
 from app.auth import CurrentTenant
 from app.errors import ApiError
-from app.posts import MAX_MEDIA, MAX_TEXT_CHARS, Posts
+from app.posts import (
+    MAX_ALT_TEXT_CHARS,
+    MAX_COLLABORATORS,
+    MAX_COMMENT_CHARS,
+    MAX_MEDIA,
+    MAX_TEXT_CHARS,
+    Posts,
+)
 from app.scheduler import Scheduler
 from app.store import Post, Store
 from app.times import Moment, timestamp
@@ -14,10 +22,32 @@ from app.times import Moment, timestamp
 router = APIRouter()
 
 ENCODED_PLUS = re.compile(r" (?=\d\d:?\d\d$)")
+USERNAME = re.compile(r"[A-Za-z0-9._]{1,30}")
+PLACE_ID = re.compile(r"[0-9]*")
+
+
+def _username(value: str) -> str:
+    name = value.removeprefix("@")
+    if not USERNAME.fullmatch(name):
+        raise PydanticCustomError("username", "must be the user name of an Instagram account")
+    return name
+
+
+def _place_id(value: str) -> str:
+    if not PLACE_ID.fullmatch(value):
+        raise PydanticCustomError("place", "must be the number of a Facebook page with an address")
+    return value
+
 
 Text = Annotated[str, Field(min_length=1, max_length=MAX_TEXT_CHARS)]
 Channels = Annotated[list[Literal["instagram", "facebook"]], Field(min_length=1)]
 Media = Annotated[list[str], Field(min_length=1, max_length=MAX_MEDIA)]
+AltText = Annotated[str, Field(max_length=MAX_ALT_TEXT_CHARS)]
+Collaborators = Annotated[
+    list[Annotated[str, AfterValidator(_username)]], Field(max_length=MAX_COLLABORATORS)
+]
+PlaceId = Annotated[str, AfterValidator(_place_id)]
+Comment = Annotated[str, Field(max_length=MAX_COMMENT_CHARS)]
 Status = Literal["scheduled", "publishing", "published", "failed", "unknown", "cancelled"]
 
 
@@ -36,6 +66,11 @@ class Draft(BaseModel):
     text: Text
     channels: Channels
     media: Media
+    alt_texts: list[AltText] = []
+    ai_generated: bool = False
+    collaborators: Collaborators = []
+    place_id: PlaceId = ""
+    first_comment: Comment = ""
     # Not optional: null would leave open whether "at once" is meant.
     publish_at: Moment = None
 
@@ -46,7 +81,16 @@ class Change(BaseModel):
     text: Text = None
     channels: Channels = None
     media: Media = None
+    alt_texts: list[AltText] = None
+    ai_generated: bool = None
+    collaborators: Collaborators = None
+    place_id: PlaceId = None
+    first_comment: Comment = None
     publish_at: Moment = None
+
+
+def _part(status: str | None, error: str | None) -> dict[str, Any] | None:
+    return None if status is None else {"status": status, "error": error}
 
 
 def _public(post: Post) -> dict[str, Any]:
@@ -55,6 +99,11 @@ def _public(post: Post) -> dict[str, Any]:
         "text": post.text,
         "publish_at": timestamp(post.publish_at),
         "media": [medium.url for medium in post.media],
+        "alt_texts": [medium.alt_text for medium in post.media],
+        "ai_generated": post.ai_generated,
+        "collaborators": post.collaborators,
+        "place_id": post.place_id,
+        "first_comment": post.first_comment,
         "targets": [
             {
                 "channel": target.channel,
@@ -63,6 +112,8 @@ def _public(post: Post) -> dict[str, Any]:
                 "published_id": target.published_id,
                 "permalink": target.permalink,
                 "error": target.error,
+                "ai_label": _part(target.label_status, target.label_error),
+                "comment": _part(target.comment_status, target.comment_error),
             }
             for target in post.targets
         ],
@@ -83,13 +134,7 @@ def _taken(request: Request, tenant: str, post: Post) -> dict[str, Any]:
 @router.post("/v1/posts", status_code=201)
 async def create_post(request: Request, tenant: CurrentTenant, draft: Draft) -> dict:
     posts: Posts = request.app.state.posts
-    post = await posts.create(
-        tenant.name,
-        text=draft.text,
-        channels=draft.channels,
-        media=draft.media,
-        publish_at=draft.publish_at,
-    )
+    post = await posts.create(tenant.name, **draft.model_dump())
     return _taken(request, tenant.name, post)
 
 
@@ -118,7 +163,7 @@ async def change_post(
 ) -> dict:
     given = change.model_dump(include=change.model_fields_set)
     if not given:
-        raise ApiError(400, "Give at least one of text, channels, media and publish_at.")
+        raise ApiError(400, f"Give at least one of {', '.join(Change.model_fields)}.")
     posts: Posts = request.app.state.posts
     post = await posts.change(tenant.name, post_id, **given)
     return _taken(request, tenant.name, post)

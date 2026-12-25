@@ -39,6 +39,15 @@ def utc(seconds):
     return datetime.fromtimestamp(NOW + seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+FIELDS = {
+    "alt_texts": ["A red card", ""],
+    "ai_generated": True,
+    "collaborators": ["partner", "guest"],
+    "place_id": "42",
+    "first_comment": "Read more",
+}
+
+
 def draft(**changes):
     body = {"text": "Hello", "channels": ["instagram", "facebook"], "media": [output(1)]}
     return {name: value for name, value in (body | changes).items() if value is not ...}
@@ -76,12 +85,19 @@ async def test_a_planned_post_waits_and_its_media_are_kept(client, fake, fake_as
         "published_id": None,
         "permalink": None,
         "error": None,
+        "ai_label": None,
+        "comment": None,
     }
     assert post == {
         "id": post["id"],
         "text": "Hi",
         "publish_at": utc(HOUR),
         "media": [FakeAssets.url_of("acme", output(number)) for number in (1, 2)],
+        "alt_texts": ["", ""],
+        "ai_generated": False,
+        "collaborators": [],
+        "place_id": "",
+        "first_comment": "",
         "targets": [{"channel": "instagram"} | waiting, {"channel": "facebook"} | waiting],
         "created_at": utc(0),
         "updated_at": utc(0),
@@ -108,6 +124,28 @@ async def test_without_a_time_a_post_goes_out_at_once(client, fake):
     kept = FakeAssets.url_of("acme", output(1))
     assert [body["image_url"] for body in fake.bodies("media")] == [kept]
     assert [body["url"] for body in fake.bodies("photos")] == [kept]
+
+
+async def test_the_optional_fields_come_back_and_reach_meta(client, fake):
+    written = {"collaborators": ["@partner", " guest"], "first_comment": " Read more\n"}
+    post = await create(client, media=[output(1), output(2)], **(FIELDS | written))
+    assert {name: post[name] for name in FIELDS} == FIELDS
+    await settled(client)
+    done = await fetch(client, post["id"])
+    assert {name: done[name] for name in FIELDS} == FIELDS
+    added = {"status": "published", "error": None}
+    instagram, facebook = done["targets"]
+    assert (instagram["ai_label"], instagram["comment"]) == (None, added)
+    assert (facebook["ai_label"], facebook["comment"]) == (added, added)
+
+    *slides, carousel = fake.bodies("media")
+    assert [slide.get("alt_text") for slide in slides] == ["A red card", None]
+    assert carousel["is_ai_generated"] is True
+    assert (carousel["collaborators"], carousel["location_id"]) == (["partner", "guest"], "42")
+    assert [photo.get("alt_text_custom") for photo in fake.bodies("photos")] == ["A red card", None]
+    assert [body["place"] for body in fake.bodies("feed")] == ["42"]
+    assert fake.bodies("edit") == [{"is_ai_generated": True}]
+    assert fake.bodies("comments") == [{"message": "Read more"}] * 2
 
 
 @pytest.mark.parametrize(
@@ -150,6 +188,21 @@ async def test_a_time_with_an_offset_is_taken(client, publish_at, seconds):
         ({"media": ["https://files.example/o/acme/../studio/x/a.png"]}, "media: Every entry must"),
         ({"media": ["https://files.example/o/acme/x/card.png?a=b"]}, "media: Every entry must be"),
         ({"media": ["https://elsewhere.example/o/acme/x/card.png"]}, "media: Every entry must be"),
+        ({"alt_texts": ["One", "Two"]}, "alt_texts: Give one per image, so 1 in this post, and an"),
+        ({"alt_texts": ["x" * 1001]}, "alt_texts.0: String should have at most 1000 characters."),
+        ({"alt_texts": None}, "alt_texts: Input should be a valid list."),
+        ({"ai_generated": None}, "ai_generated: Input should be a valid boolean."),
+        ({"collaborators": ["a", "b", "c", "d"]}, "collaborators: List should have at most 3 item"),
+        ({"collaborators": ["Acme GmbH"]}, "collaborators.0: must be the user name of an Instagra"),
+        (
+            {"collaborators": ["partner"], "channels": ["facebook"]},
+            "collaborators: Only Instagram has them, and the post does not go there.",
+        ),
+        ({"place_id": "Berlin"}, "place_id: must be the number of a Facebook page with an address"),
+        ({"place_id": 42}, "place_id: Input should be a valid string."),
+        ({"first_comment": None}, "first_comment: Input should be a valid string."),
+        ({"first_comment": "x" * 2201}, "first_comment: Instagram takes at most 2200 characters, "),
+        ({"first_comment": "x" * 8001}, "first_comment: String should have at most 8000 character"),
     ],
 )
 async def test_what_cannot_be_published_is_refused_with_a_sentence(
@@ -371,6 +424,37 @@ async def test_media_can_be_swapped_with_the_urls_of_the_answer(client, fake_ass
     assert response.json()["post"]["media"] == [FakeAssets.url_of("acme", url) for url in order]
 
 
+async def test_the_optional_fields_can_be_given_later_and_taken_away(client, fake_assets):
+    post = await create(client, publish_at=at(HOUR), media=[output(1), output(2)])
+    fake_assets.calls.clear()
+    path = f"/v1/posts/{post['id']}"
+    changed = await client.patch(path, json=FIELDS, headers=ACME)
+    assert changed.json()["post"] == post | FIELDS
+    # An answer can be sent back as it is.
+    before = {name: post[name] for name in FIELDS}
+    assert (await client.patch(path, json=before, headers=ACME)).json()["post"] == post
+    await client.patch(path, json=FIELDS, headers=ACME)
+    nothing = before | {"alt_texts": []}
+    assert (await client.patch(path, json=nothing, headers=ACME)).json()["post"] == post
+    assert fake_assets.calls == []
+
+
+async def test_an_alt_text_stays_with_its_image(client):
+    post = await create(
+        client, publish_at=at(HOUR), media=[output(1), output(2)], alt_texts=["One", "Two"]
+    )
+    path = f"/v1/posts/{post['id']}"
+    media = [post["media"][1], output(3), post["media"][0]]
+    changed = await client.patch(path, json={"media": media}, headers=ACME)
+    assert changed.json()["post"]["alt_texts"] == ["Two", "", "One"]
+    changed = await client.patch(path, json={"publish_at": at(5 * DAY)}, headers=ACME)
+    assert changed.json()["post"]["alt_texts"] == ["Two", "", "One"]
+    changed = await client.patch(
+        path, json={"media": [output(1)], "alt_texts": ["Only"]}, headers=ACME
+    )
+    assert changed.json()["post"]["alt_texts"] == ["Only"]
+
+
 async def test_channels_can_be_changed(client):
     post = await create(client, publish_at=at(HOUR), channels=["facebook"])
     path = f"/v1/posts/{post['id']}"
@@ -381,7 +465,11 @@ async def test_channels_can_be_changed(client):
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({}, "Give at least one of text, channels, media and publish_at."),
+        (
+            {},
+            "Give at least one of text, channels, media, alt_texts, ai_generated, collaborators, "
+            "place_id, first_comment, publish_at.",
+        ),
         ({"text": ""}, "text: String should have at least 1 character."),
         ({"text": None}, "text: Input should be a valid string."),
         ({"publish_at": None}, "publish_at: must be an ISO 8601 time"),
@@ -389,6 +477,9 @@ async def test_channels_can_be_changed(client):
         ({"media": [output(1, "studio")]}, "media: Every entry must be the URL"),
         ({"id": "po_1"}, "id: Extra inputs are not permitted."),
         ({"channels": ["instagram"]}, "text: Instagram takes at most 2200 characters"),
+        ({"alt_texts": ["One", "Two"]}, "alt_texts: Give one per image, so 1 in this post"),
+        ({"collaborators": ["partner"]}, "collaborators: Only Instagram has them"),
+        ({"first_comment": None}, "first_comment: Input should be a valid string."),
     ],
 )
 async def test_a_change_is_checked_like_a_new_post(client, change, message):

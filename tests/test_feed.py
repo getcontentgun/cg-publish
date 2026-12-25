@@ -88,6 +88,13 @@ async def test_the_calendar_holds_an_event_for_every_post(config, clock):
     ]
 
 
+def test_an_event_shows_the_first_comment(config):
+    post = post_of(first_comment="Read more, see below")
+    (description,) = values_of(calendar("ContentGun", [post]), "DESCRIPTION")
+    parts = description.split("\\n\\n")
+    assert parts[1:3] == ["And the rest", "First comment: Read more\\, see below"]
+
+
 async def test_what_was_cancelled_and_what_is_long_past_is_left_out(config, clock):
     connect(config, "acme")
     with stored(config) as store:

@@ -4,7 +4,7 @@ import secrets
 import sqlite3
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +28,10 @@ PUBLISHED = "published"
 FAILED = "failed"
 UNKNOWN = "unknown"
 CANCELLED = "cancelled"
+
+LABEL = "label"
+COMMENT = "comment"
+PARTS = (LABEL, COMMENT)
 
 # One entry per version of the schema. An entry that was released stays as it is; a change is a
 # new entry.
@@ -79,6 +83,18 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         )""",
         "CREATE INDEX targets_by_status ON targets (status)",
     ),
+    (
+        "ALTER TABLE posts ADD COLUMN ai_generated INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE posts ADD COLUMN collaborators TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE posts ADD COLUMN place_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE posts ADD COLUMN first_comment TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE post_media ADD COLUMN alt_text TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE targets ADD COLUMN label_status TEXT",
+        "ALTER TABLE targets ADD COLUMN label_error TEXT",
+        "ALTER TABLE targets ADD COLUMN comment_status TEXT",
+        "ALTER TABLE targets ADD COLUMN comment_committed_at BIGINT",
+        "ALTER TABLE targets ADD COLUMN comment_error TEXT",
+    ),
 )
 
 
@@ -118,12 +134,15 @@ class Medium:
     source_url: str
     url: str
     expires_at: int
+    alt_text: str = ""
 
 
 @dataclass(frozen=True)
 class Target:
     """One channel of a post. committed_at is set right before the request that publishes: without
-    it nothing can be out."""
+    it nothing can be out. The AI label and the comment are parts that are added to a post that is
+    out, so before that they have no status. comment_committed_at is set right before the request
+    that adds the comment."""
 
     channel: str
     status: str = SCHEDULED
@@ -134,6 +153,16 @@ class Target:
     error: str | None = None
     published_at: int | None = None
     notified_at: int | None = None
+    label_status: str | None = None
+    label_error: str | None = None
+    comment_status: str | None = None
+    comment_committed_at: int | None = None
+    comment_error: str | None = None
+
+    @property
+    def owed(self) -> tuple[str, ...]:
+        """The parts that are still to be added."""
+        return tuple(part for part in PARTS if getattr(self, f"{part}_status") == PUBLISHING)
 
 
 @dataclass(frozen=True)
@@ -146,6 +175,10 @@ class Post:
     updated_at: int
     media: tuple[Medium, ...]
     targets: tuple[Target, ...]
+    ai_generated: bool = False
+    collaborators: Sequence[str] = ()
+    place_id: str = ""
+    first_comment: str = ""
 
     @property
     def title(self) -> str:
@@ -165,6 +198,16 @@ class Claim:
     @property
     def target(self) -> Target:
         return self.post.target(self.channel)
+
+    @property
+    def parts(self) -> tuple[str, ...]:
+        """What is added to the post once it is out. Instagram takes the AI label with the post."""
+        parts = []
+        if self.post.ai_generated and self.channel == FACEBOOK:
+            parts.append(LABEL)
+        if self.post.first_comment:
+            parts.append(COMMENT)
+        return tuple(parts)
 
 
 class Store:
@@ -336,19 +379,7 @@ class Store:
             ):
                 if _doubles(post, other):
                     return other.id
-            self._db.execute(
-                """INSERT INTO posts (id, tenant, text, publish_at, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)""",
-                (
-                    post.id,
-                    post.tenant,
-                    post.text,
-                    post.publish_at,
-                    post.created_at,
-                    post.updated_at,
-                ),
-            )
-            self._add_parts(post)
+            self._insert(post)
         return None
 
     def replace_post(self, before: Post, after: Post) -> bool:
@@ -356,21 +387,42 @@ class Store:
         with self._transaction():
             if self._posts("id = ?", before.id) != [before]:
                 return False
-            self._db.execute(
-                "UPDATE posts SET text = ?, publish_at = ?, updated_at = ? WHERE id = ?",
-                (after.text, after.publish_at, after.updated_at, after.id),
-            )
-            self._db.execute("DELETE FROM post_media WHERE post_id = ?", (after.id,))
-            self._db.execute("DELETE FROM targets WHERE post_id = ?", (after.id,))
-            self._add_parts(after)
+            # ON DELETE CASCADE takes its media and targets along.
+            self._db.execute("DELETE FROM posts WHERE id = ?", (before.id,))
+            self._insert(after)
         return True
 
-    def _add_parts(self, post: Post) -> None:
+    def _insert(self, post: Post) -> None:
+        self._db.execute(
+            """INSERT INTO posts (
+                id, tenant, text, publish_at, created_at, updated_at, ai_generated, collaborators,
+                place_id, first_comment
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                post.id,
+                post.tenant,
+                post.text,
+                post.publish_at,
+                post.created_at,
+                post.updated_at,
+                int(post.ai_generated),
+                " ".join(post.collaborators),
+                post.place_id,
+                post.first_comment,
+            ),
+        )
         self._db.executemany(
-            """INSERT INTO post_media (post_id, position, source_url, url, expires_at)
-            VALUES (?, ?, ?, ?, ?)""",
+            """INSERT INTO post_media (post_id, position, source_url, url, expires_at, alt_text)
+            VALUES (?, ?, ?, ?, ?, ?)""",
             [
-                (post.id, position, medium.source_url, medium.url, medium.expires_at)
+                (
+                    post.id,
+                    position,
+                    medium.source_url,
+                    medium.url,
+                    medium.expires_at,
+                    medium.alt_text,
+                )
                 for position, medium in enumerate(post.media, start=1)
             ],
         )
@@ -423,7 +475,11 @@ class Store:
         ).fetchall()
         return [
             Post(
-                **{name: row[name] for name in row.keys()},
+                **{name: row[name] for name in row.keys()}
+                | {
+                    "ai_generated": bool(row["ai_generated"]),
+                    "collaborators": tuple(row["collaborators"].split()),
+                },
                 media=tuple(media[row["id"]]),
                 targets=tuple(
                     sorted(targets[row["id"]], key=lambda target: CHANNELS.index(target.channel))
@@ -455,11 +511,29 @@ class Store:
         stopped."""
         return self._claims("targets.status = 'publishing' AND targets.committed_at IS NOT NULL")
 
-    def untold(self) -> list[Claim]:
-        """The targets that did not work out and that nobody was told about."""
+    def incomplete(self) -> list[Claim]:
+        """The targets that are out, but were not given all their parts before the service
+        stopped."""
         return self._claims(
-            "targets.status IN ('failed', 'unknown') AND targets.notified_at IS NULL"
+            "targets.label_status = 'publishing' OR targets.comment_status = 'publishing'"
         )
+
+    def untold(self) -> list[Claim]:
+        """The targets that did not work out, or not in full, and that nobody was told about. One
+        that still waits for its comment may have more to tell."""
+        return self._claims(
+            """targets.notified_at IS NULL AND (
+                targets.status IN ('failed', 'unknown')
+                OR targets.comment_status IN ('failed', 'unknown')
+                OR (
+                    targets.label_status IN ('failed', 'unknown')
+                    AND COALESCE(targets.comment_status, '') <> 'publishing'
+                )
+            )"""
+        )
+
+    def reread(self, claim: Claim) -> Claim:
+        return Claim(self._posts("id = ?", claim.post.id)[0], claim.channel)
 
     def _claims(self, condition: str, *values: object) -> list[Claim]:
         rows = self._db.execute(

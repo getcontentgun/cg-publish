@@ -26,7 +26,8 @@ def failure(
 
 @dataclass(frozen=True)
 class Call:
-    """One request. kind is the edge a POST goes to, the first field a GET asks for, or delete."""
+    """One request. kind is the edge a POST goes to, or edit when it goes to the object itself, the
+    first field a GET asks for, or delete."""
 
     kind: str
     path: str
@@ -48,6 +49,8 @@ class FakeGraph:
             "id": PAGE_ID,
         }
         self.page_token: str | None = PAGE_TOKEN
+        self.granted = [("pages_manage_posts", "granted"), ("instagram_basic", "granted")]
+        self.tasks = {PAGE_ID: ["MODERATE", "CREATE_CONTENT"]}
         self.images: dict[str, str] = {}
         self.statuses: dict[str, list[str]] = {}
         self.most_at_once = 0
@@ -90,7 +93,7 @@ class FakeGraph:
         assert (request.url.host, version) == ("graph.facebook.com", "v27.0")
         body = json.loads(request.content) if request.content else {}
         if request.method == "POST":
-            kind = path.rpartition("/")[2]
+            kind = path.rpartition("/")[2] if "/" in path else "edit"
         elif request.method == "GET":
             kind = request.url.params["fields"].partition(",")[0]
         else:
@@ -140,6 +143,21 @@ class FakeGraph:
 
     def _feed(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         return {"id": self._new_id(f"{PAGE_ID}_")}
+
+    def _edit(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        return {"success": True}
+
+    def _comments(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        return {"id": self._new_id("comment-")}
+
+    def _permission(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        return {"data": [{"permission": name, "status": state} for name, state in self.granted]}
+
+    def _tasks(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        return {"data": [{"id": page, "tasks": tasks} for page, tasks in self.tasks.items()]}
+
+    def _id(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        return {"id": path}
 
     def _permalink(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         return {"permalink": f"https://www.instagram.com/p/{path}/", "id": path}

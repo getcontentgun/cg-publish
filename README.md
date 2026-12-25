@@ -21,7 +21,8 @@ curl -sS -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8050/v1/posts/<id>
 
 The first answers `201` with the post and publishes it at that time, or at once without
 `publish_at`. The second shows its status on every channel. Until its time comes, a post can be
-changed and cancelled. Every route is in [docs/README.md](docs/README.md).
+changed and cancelled. It can also have alt texts, an AI label, collaborators on Instagram, a place
+and a first comment. Every route and field is in [docs/README.md](docs/README.md).
 
 A post never goes out twice: the request that publishes is sent once, and when its outcome stays
 unclear, the service asks a person to look instead of trying again.
@@ -57,11 +58,14 @@ internet.
 ## Connecting a tenant
 
 A tenant publishes to one Facebook page and to the Instagram account linked to that page, both with
-one System User Token of Meta. The token needs `instagram_basic`, `instagram_content_publish`,
-`pages_manage_posts`, `pages_read_engagement` and `pages_show_list`. Its system user needs access to
-the Instagram account, and to the page with the right to create content: Facebook takes the photos
-of a carousel from the page itself only, so the service asks Meta for the token of the page before
-every post there.
+one System User Token of Meta. [docs/meta-token.md](docs/meta-token.md) shows step by step how to make
+one, and which permissions it needs.
+
+Its system user needs access to the Instagram account, and to the page with the right to create
+content: Facebook takes the photos of a carousel from the page itself only, so the service asks Meta
+for the token of the page before every post there. A first comment needs three more permissions, and
+on Facebook the right to moderate comments on the page. Without them a post goes out all the same,
+but its comment fails.
 
 ```
 .venv/bin/python -m app.admin connect default 1234567890 --notify team@example.com
@@ -91,6 +95,9 @@ The one given to `--notify` gets a mail, in German and in English, with the post
 time and what Meta said. `failed` means that the post is not out. `unknown` means that nobody can say:
 look at the account first, and create the post again only if it is missing there.
 
+A post can also be out without its first comment, or on Facebook without its AI label. The mail then
+names the address of the post and what is missing, to be added there by hand.
+
 The service has to be running when a post is due. After a restart it makes up for what it missed, up
 to `LATE_TOLERANCE_MINUTES` late. Only one process may run on a database; a second one does not
 start.
@@ -104,13 +111,17 @@ bin/test
 ruff, then pytest. No test reaches the network: `tests/fake_graph.py` answers in place of Meta, and
 `tests/fake_assets.py` in place of `contentgun-assets`.
 
-`scripts/try_meta.py` runs an image and a carousel through the real Graph API, without the service.
-Run it before `GRAPH_API_VERSION` changes. It publishes nothing unless `--publish` is given, and
-then it does so for everyone to see:
+`scripts/try_meta.py` runs every field of a post, an image and a carousel through the real Graph API,
+without the service. Run it before `GRAPH_API_VERSION` changes. It publishes nothing unless
+`--publish` is given, and then it does so for everyone to see:
 
 ```
-.venv/bin/python scripts/try_meta.py 1234567890 https://files.example/1.png https://files.example/2.png
+.venv/bin/python scripts/try_meta.py 1234567890 https://files.example/1.png https://files.example/2.png \
+  --place 9876543210 --collaborator acme.partner
 ```
+
+`--place` takes the id of a Facebook page with an address and `--collaborator` the name of another
+Instagram account, who is invited only with `--publish`. Without them these two fields are left out.
 
 ## Configuration
 

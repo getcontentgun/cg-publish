@@ -7,7 +7,7 @@ from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
 
 from app.config import Settings
-from app.store import UNKNOWN, Claim, Connection
+from app.store import COMMENT, FAILED, LABEL, PUBLISHED, UNKNOWN, Claim, Connection
 from app.times import LOCAL_ZONE, local
 
 logger = logging.getLogger(__name__)
@@ -76,16 +76,64 @@ Please look at the account. ContentGun does not try again, so that nothing goes 
 post is missing there, please create it again.
 """
 
+INCOMPLETE_SUBJECT = "ContentGun: {channel}-Post unvollständig / {channel} post incomplete"
+INCOMPLETE_BODY = """\
+Guten Tag,
+
+dieser Post ist auf {channel} erschienen, aber nicht alles daran hat geklappt:
+
+  Post:      {title}
+  ID:        {post_id}
+  Account:   {account}
+  Zeitpunkt: {when_de} ({zone})
+  Adresse:   {permalink}
+
+{missing_de}
+
+ContentGun versucht es nicht noch einmal. Bitte sehen Sie sich den Post an und ergänzen Sie dort, \
+was fehlt.
+
+--------------------
+
+Hello,
+
+this post went out on {channel}, but not all of it worked out:
+
+  Post:    {title}
+  ID:      {post_id}
+  Account: {account}
+  Time:    {when_en} ({zone})
+  Address: {permalink}
+
+{missing_en}
+
+ContentGun does not try again. Please look at the post and add there what is missing.
+"""
+
+MAILS = {
+    FAILED: (FAILED_SUBJECT, FAILED_BODY),
+    UNKNOWN: (UNKNOWN_SUBJECT, UNKNOWN_BODY),
+    PUBLISHED: (INCOMPLETE_SUBJECT, INCOMPLETE_BODY),
+}
+MISSING = {
+    LABEL: ("  KI-Label: {error}", "  AI label: {error}"),
+    COMMENT: (
+        "  Erster Kommentar: {error}\n  Text des Kommentars: {comment}",
+        "  First comment: {error}\n  Text of the comment: {comment}",
+    ),
+}
+
 
 def failure_mail(claim: Claim, connection: Connection, sender: str) -> EmailMessage:
-    """What the one who connected a tenant is told about a target that did not work out, in German
-    and in English: nobody knows here which of the two they read."""
+    """What the one who connected a tenant is told about a target that did not work out, or not in
+    full, in German and in English: nobody knows here which of the two they read."""
     post, target = claim.post, claim.target
-    subject, body = (
-        (UNKNOWN_SUBJECT, UNKNOWN_BODY)
-        if target.status == UNKNOWN
-        else (FAILED_SUBJECT, FAILED_BODY)
-    )
+    subject, body = MAILS[target.status]
+    missing = [
+        [line.format(error=error, comment=post.first_comment) for line in lines]
+        for part, lines in MISSING.items()
+        if (error := getattr(target, f"{part}_error")) is not None
+    ]
     accounts = {account.channel: account.name for account in connection.channels}
     when = local(post.publish_at)
     texts = {
@@ -97,6 +145,9 @@ def failure_mail(claim: Claim, connection: Connection, sender: str) -> EmailMess
         "when_en": when.strftime("%Y-%m-%d %H:%M"),
         "zone": LOCAL_ZONE.key,
         "error": target.error,
+        "permalink": target.permalink or "-",
+        "missing_de": "\n".join(german for german, _ in missing),
+        "missing_en": "\n".join(english for _, english in missing),
     }
     message = EmailMessage()
     message["Subject"] = subject.format(**texts)
@@ -110,8 +161,8 @@ def failure_mail(claim: Claim, connection: Connection, sender: str) -> EmailMess
 
 
 class Notifier:
-    """Tells who connected a tenant that a target did not work out: by mail, or with MAIL=console
-    by a line in the log, which leaves out the text of the post."""
+    """Tells who connected a tenant that a target did not work out, or not in full: by mail, or with
+    MAIL=console by a line in the log, which leaves out the text of the post."""
 
     def __init__(self, config: Settings):
         self._config = config

@@ -1,12 +1,13 @@
 import sqlite3
 import stat
+from dataclasses import replace
 
 import pytest
 
 from app import store as store_module
 from app.crypto import SealError, Vault
-from app.store import MIGRATIONS, Channel, Store
-from tests.conftest import HOUR, NOW, TOKEN_KEY, connection_of, post_of
+from app.store import MIGRATIONS, Channel, Medium, Store, Target
+from tests.conftest import HOUR, KEPT, NOW, TOKEN_KEY, connection_of, post_of
 from tests.fake_graph import INSTAGRAM_ID, PAGE_ID, TOKEN
 
 
@@ -23,14 +24,8 @@ def store(path):
 
 
 def add_post(store, post_id, tenant, **targets):
-    database = sqlite3.connect(store.path)
-    with database:
-        database.execute("INSERT INTO posts VALUES (?, ?, 'Text', 1, 1, 1)", (post_id, tenant))
-        database.executemany(
-            "INSERT INTO targets (post_id, channel, status) VALUES (?, ?, ?)",
-            [(post_id, channel, status) for channel, status in targets.items()],
-        )
-    database.close()
+    states = tuple(Target(channel, status) for channel, status in targets.items())
+    store.add_post(post_of(post_id, tenant=tenant, targets=states), NOW)
 
 
 def test_a_connection_comes_back_with_its_channels(store):
@@ -138,6 +133,32 @@ def test_a_migration_that_fails_leaves_the_schema_as_it_was(store, path, monkeyp
     again.close()
 
 
+def test_a_post_of_the_first_version_has_none_of_the_newer_fields(path, monkeypatch):
+    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:1])
+    Store(path, Vault(TOKEN_KEY)).close()
+    monkeypatch.undo()
+    database = sqlite3.connect(path)
+    with database:
+        database.execute("INSERT INTO posts VALUES ('po_1', 'acme', 'Text', 1, 2, 3)")
+        database.execute("INSERT INTO post_media VALUES ('po_1', 1, 'source', ?, 4)", (KEPT,))
+        database.execute(
+            "INSERT INTO targets (post_id, channel, status) VALUES ('po_1', 'facebook', 'failed')"
+        )
+    database.close()
+    store = Store(path, Vault(TOKEN_KEY))
+    post = post_of(
+        text="Text",
+        publish_at=1,
+        created_at=2,
+        updated_at=3,
+        media=(Medium("source", KEPT, 4),),
+        targets=(Target("facebook", "failed"),),
+    )
+    assert store.post("acme", "po_1") == post
+    assert store.incomplete() == []
+    store.close()
+
+
 def test_the_database_of_a_newer_service_stops_the_start(store, path):
     database = sqlite3.connect(path)
     database.execute(f"PRAGMA user_version = {len(MIGRATIONS) + 1}")
@@ -163,6 +184,37 @@ def test_scheduled_posts_count_once_however_many_channels_they_have(store):
 
 def pairs(claims):
     return [(claim.post.id, claim.channel) for claim in claims]
+
+
+def test_a_post_comes_back_with_all_its_fields(store):
+    post = post_of(
+        media=(Medium("source", KEPT, NOW, "A red card"), Medium("other", KEPT, NOW)),
+        ai_generated=True,
+        collaborators=("partner", "guest"),
+        place_id="42",
+        first_comment="Read more",
+    )
+    store.add_post(post, NOW)
+    assert store.post("acme", "po_1") == post
+    plain = replace(post, ai_generated=False, collaborators=(), place_id="", first_comment="")
+    assert store.replace_post(post, plain) is True
+    assert store.post("acme", "po_1") == plain
+    assert store.replace_post(post, plain) is False
+
+
+def test_a_target_is_told_about_once_nothing_more_can_happen_to_it(store):
+    store.add_post(post_of(channels=["facebook"]), NOW)
+    (claim,) = store.claim_due(NOW)
+    store.update_target(
+        claim, NOW, status="published", label_status="failed", comment_status="publishing"
+    )
+    assert pairs(store.incomplete()) == [("po_1", "facebook")]
+    assert store.untold() == []
+    store.update_target(claim, NOW, comment_status="published")
+    assert store.incomplete() == []
+    assert pairs(store.untold()) == [("po_1", "facebook")]
+    store.update_target(claim, NOW, notified_at=NOW)
+    assert store.untold() == []
 
 
 def test_what_is_due_is_taken_once_and_in_order(store):

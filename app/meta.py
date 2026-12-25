@@ -62,6 +62,24 @@ class Page:
 
 
 @dataclass(frozen=True)
+class Image:
+    url: str
+    alt_text: str = ""
+
+
+@dataclass(frozen=True)
+class Content:
+    """What a post shows, for both channels. What is empty is not sent, and each channel leaves out
+    what it has no field for."""
+
+    text: str
+    images: tuple[Image, ...]
+    ai_generated: bool = False
+    collaborators: Sequence[str] = ()
+    place_id: str = ""
+
+
+@dataclass(frozen=True)
 class Prepared:
     """A post of which everything is done that may be repeated. What is left is this one request,
     and it is the one that publishes."""
@@ -89,10 +107,15 @@ def _string(body: dict[str, Any], name: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _given(**fields: object) -> dict[str, object]:
+    return {name: value for name, value in fields.items() if value}
+
+
 class Graph:
     """The Graph API with the token of one tenant, in the Authorization header of every request.
-    read() and create() repeat a request that failed temporarily; what create() makes stays
-    invisible until it is published. publish() sends its request once, whatever happens."""
+    read(), create() and edit() repeat a request that failed temporarily; what create() makes stays
+    invisible until it is published, and an edit made twice is the same as made once. publish()
+    sends its request once, whatever happens."""
 
     def __init__(
         self,
@@ -122,6 +145,10 @@ class Graph:
         if created is None:
             raise GraphError("Meta answered without an id.")
         return created
+
+    async def edit(self, path: str, body: dict[str, Any]) -> None:
+        if (await self._repeat("POST", path, json=body)).get("success") is False:
+            raise GraphError("Meta did not make the change.")
 
     async def publish(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         return await self._send("POST", path, json=body, timeout_s=PUBLISH_TIMEOUT_S)
@@ -211,32 +238,39 @@ async def as_page(graph: Graph, page_id: str) -> Graph:
 
 
 async def _each_slide(
-    image_urls: Sequence[str], make: Callable[[str], Awaitable[str]]
+    images: Sequence[Image], make: Callable[[Image], Awaitable[str]]
 ) -> list[str]:
-    async def one(number: int, image_url: str) -> str:
+    async def one(number: int, image: Image) -> str:
         try:
-            return await make(image_url)
+            return await make(image)
         except GraphError as error:
             raise error.of_slide(number) from None
 
-    return await each(image_urls, one, CONCURRENCY)
+    return await each(images, one, CONCURRENCY)
 
 
 class Instagram:
-    """Publishes to one Instagram account. prepare() may run again after a failure, publish() must
-    not run twice for one post."""
+    """Publishes to one Instagram account. prepare() may run again after a failure, publish() and
+    comment() must not run twice for one post."""
 
     def __init__(self, graph: Graph, account_id: str):
         self._graph = graph
         self._account_id = account_id
 
-    async def prepare(self, text: str, image_urls: Sequence[str]) -> Prepared:
-        if len(image_urls) == 1:
-            container_id = await self._container({"image_url": image_urls[0], "caption": text})
+    async def prepare(self, content: Content) -> Prepared:
+        # A slide takes none of these, so a carousel has them on its own container.
+        details = _given(
+            caption=content.text,
+            is_ai_generated=content.ai_generated,
+            collaborators=list(content.collaborators),
+            location_id=content.place_id,
+        )
+        if len(content.images) == 1:
+            container_id = await self._container(self._image(content.images[0]) | details)
         else:
-            children = await _each_slide(image_urls, self._slide)
+            children = await _each_slide(content.images, self._slide)
             container_id = await self._container(
-                {"media_type": "CAROUSEL", "children": ",".join(children), "caption": text}
+                {"media_type": "CAROUSEL", "children": ",".join(children)} | details
             )
         return Prepared(
             f"{self._account_id}/media_publish", {"creation_id": container_id}, container_id
@@ -270,8 +304,15 @@ class Instagram:
     async def permalink(self, published_id: str) -> str | None:
         return await _permalink(self._graph, published_id, "permalink")
 
-    async def _slide(self, image_url: str) -> str:
-        return await self._container({"image_url": image_url, "is_carousel_item": True})
+    async def comment(self, published_id: str, text: str) -> None:
+        await _comment(self._graph, published_id, text)
+
+    @staticmethod
+    def _image(image: Image) -> dict[str, object]:
+        return {"image_url": image.url} | _given(alt_text=image.alt_text)
+
+    async def _slide(self, image: Image) -> str:
+        return await self._container(self._image(image) | {"is_carousel_item": True})
 
     async def _container(self, body: dict[str, Any]) -> str:
         """A container that is ready, to be published or to go into a carousel."""
@@ -300,17 +341,14 @@ class Facebook:
         self._graph = graph
         self._page_id = page_id
 
-    async def prepare(self, text: str, image_urls: Sequence[str]) -> Prepared:
-        if len(image_urls) == 1:
-            return Prepared(
-                f"{self._page_id}/photos",
-                {"url": image_urls[0], "caption": text, "published": True},
-            )
-        photos = await _each_slide(image_urls, self._photo)
-        return Prepared(
-            f"{self._page_id}/feed",
-            {"message": text, "attached_media": [{"media_fbid": photo} for photo in photos]},
-        )
+    async def prepare(self, content: Content) -> Prepared:
+        place = _given(place=content.place_id)
+        if len(content.images) == 1:
+            photo = self._image(content.images[0]) | {"caption": content.text, "published": True}
+            return Prepared(f"{self._page_id}/photos", photo | place)
+        photos = await _each_slide(content.images, self._photo)
+        attached = {"attached_media": [{"media_fbid": photo} for photo in photos]}
+        return Prepared(f"{self._page_id}/feed", {"message": content.text} | attached | place)
 
     async def publish(self, prepared: Prepared) -> str | None:
         """The id of the published post."""
@@ -320,10 +358,25 @@ class Facebook:
     async def permalink(self, published_id: str) -> str | None:
         return await _permalink(self._graph, published_id, "permalink_url")
 
-    async def _photo(self, image_url: str) -> str:
+    async def label(self, published_id: str) -> None:
+        """Marks a published post as made with AI. Facebook has no field for that in a new post."""
+        await self._graph.edit(published_id, {"is_ai_generated": True})
+
+    async def comment(self, published_id: str, text: str) -> None:
+        await _comment(self._graph, published_id, text)
+
+    @staticmethod
+    def _image(image: Image) -> dict[str, object]:
+        return {"url": image.url} | _given(alt_text_custom=image.alt_text)
+
+    async def _photo(self, image: Image) -> str:
         return await self._graph.create(
-            f"{self._page_id}/photos", {"url": image_url, "published": False}
+            f"{self._page_id}/photos", self._image(image) | {"published": False}
         )
+
+
+async def _comment(graph: Graph, published_id: str, text: str) -> None:
+    await graph.publish(f"{published_id}/comments", {"message": text})
 
 
 async def _permalink(graph: Graph, published_id: str, field: str) -> str | None:

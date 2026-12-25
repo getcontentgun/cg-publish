@@ -8,7 +8,7 @@ import pytest
 from app import scheduler as scheduler_module
 from app.notify import Notifier
 from app.request_id import request_id_var
-from app.scheduler import MAYBE_OUT
+from app.scheduler import MAYBE_OUT, MAYBE_THERE
 from tests.conftest import (
     HOUR,
     KEPT,
@@ -37,6 +37,11 @@ def read_post(config, post_id="po_1"):
 
 def states(post):
     return {target.channel: target.status for target in post.targets}
+
+
+def parts(post, channel):
+    target = post.target(channel)
+    return {"label": target.label_status, "comment": target.comment_status}
 
 
 def lines(caplog, start):
@@ -220,10 +225,10 @@ async def test_the_marker_is_stored_before_the_request_goes_out(
     async with running(ready, clock) as client:
         await arrived.wait()
         target = read_post(ready).target(channel)
-        assert (target.status, target.committed_at) == ("publishing", NOW)
-        assert target.container_id == container
         go_on.set()
         await settled(client)
+    assert (target.status, target.committed_at) == ("publishing", NOW)
+    assert target.container_id == container
     assert states(read_post(ready)) == {channel: "published"}
 
 
@@ -247,9 +252,10 @@ async def test_a_stop_before_the_request_leaves_the_post_to_the_next_start(ready
     assert (fake.kinds.count("media_publish"), fake.kinds.count("photos")) == (1, 1)
 
 
-async def test_a_stop_during_the_request_waits_for_its_outcome(ready, clock, fake):
-    store_post(ready, post_of(channels=["facebook"]))
-    arrived, go_on = fake.hold("photos")
+@pytest.mark.parametrize("kind", ["photos", "comments"])
+async def test_a_stop_during_the_request_waits_for_its_outcome(ready, clock, fake, kind):
+    store_post(ready, post_of(channels=["facebook"], first_comment="Read more"))
+    arrived, go_on = fake.hold(kind)
 
     async def answer_later():
         await asyncio.sleep(0.05)
@@ -259,9 +265,173 @@ async def test_a_stop_during_the_request_waits_for_its_outcome(ready, clock, fak
         await arrived.wait()
         answering = asyncio.create_task(answer_later())
     await answering
-    target = read_post(ready).target("facebook")
-    assert (target.status, target.published_at) == ("published", NOW)
-    assert fake.kinds.count("photos") == 1
+    post = read_post(ready)
+    assert states(post) == {"facebook": "published"}
+    outcome = {"photos": "publishing", "comments": "published"}[kind]
+    assert parts(post, "facebook") == {"label": None, "comment": outcome}
+    assert (fake.kinds.count("photos"), post.target("facebook").published_at) == (1, NOW)
+
+
+async def test_what_is_added_to_a_post_follows_once_it_is_out(ready, clock, fake, caplog):
+    store_post(ready, post_of(ai_generated=True, first_comment="Read more"))
+    async with running(ready, clock) as client:
+        await settled(client)
+    post = read_post(ready)
+    assert parts(post, "instagram") == {"label": None, "comment": "published"}
+    assert parts(post, "facebook") == {"label": "published", "comment": "published"}
+    published = {target.channel: target.published_id for target in post.targets}
+
+    def sent_with(token):
+        header = f"Bearer {token}"
+        calls = [call for call in fake.calls if call.request.headers["authorization"] == header]
+        return [(call.kind, call.path) for call in calls]
+
+    assert sent_with(TOKEN)[-3:] == [
+        ("media_publish", f"{INSTAGRAM_ID}/media_publish"),
+        ("permalink", published["instagram"]),
+        ("comments", f"{published['instagram']}/comments"),
+    ]
+    assert sent_with(PAGE_TOKEN)[-3:] == [
+        ("permalink_url", published["facebook"]),
+        ("edit", published["facebook"]),
+        ("comments", f"{published['facebook']}/comments"),
+    ]
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+async def test_nothing_is_added_to_a_post_that_may_not_be_out(ready, clock, fake):
+    fake.answer("media_publish", LOST)
+    fake.answer("photos", failure(400, 100, "No"))
+    store_post(ready, post_of(ai_generated=True, first_comment="Read more"))
+    for _ in range(2):
+        async with running(ready, clock) as client:
+            await settled(client)
+    post = read_post(ready)
+    assert states(post) == {"instagram": "unknown", "facebook": "failed"}
+    assert parts(post, "instagram") == parts(post, "facebook") == {"label": None, "comment": None}
+    assert "comments" not in fake.kinds and "edit" not in fake.kinds
+
+
+@pytest.mark.parametrize("channel", ["instagram", "facebook"])
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [
+        (LOST, "unknown"),
+        (failure(500, 2), "unknown"),
+        (failure(400, 10, "Requires another permission"), "failed"),
+        (failure(400, 4, "Request limit reached", is_transient=True), "failed"),
+    ],
+)
+async def test_a_comment_is_never_repeated_and_the_post_stays_out(
+    ready, clock, fake, caplog, channel, answer, status
+):
+    fake.answer("comments", answer)
+    store_post(ready, post_of(channels=[channel], first_comment="Read more"))
+    for _ in range(2):
+        async with running(ready, clock) as client:
+            await settled(client)
+            client.app.state.scheduler.tick()
+            await settled(client)
+    assert fake.kinds.count("comments") == 1
+    target = read_post(ready).target(channel)
+    assert (target.status, target.error, target.comment_status) == ("published", None, status)
+    assert target.comment_error.endswith(MAYBE_THERE) is (status == "unknown")
+    start = f"Not added tenant=acme channel={channel} post=po_1 part=comment status={status}: "
+    assert lines(caplog, "Not added") == [f"{start}{target.comment_error}"]
+
+
+async def test_a_label_that_is_refused_does_not_stop_the_comment(ready, clock, fake):
+    fake.answer("edit", failure(400, 100, "This content cannot be edited"))
+    store_post(ready, post_of(channels=["facebook"], ai_generated=True, first_comment="Read more"))
+    async with running(ready, clock) as client:
+        await settled(client)
+    post = read_post(ready)
+    assert states(post) == {"facebook": "published"}
+    assert parts(post, "facebook") == {"label": "failed", "comment": "published"}
+    message = "Meta rejected the request (HTTP 400, code 100): This content cannot be edited."
+    assert post.target("facebook").label_error == message
+
+
+async def test_the_marker_is_stored_before_the_comment_goes_out(ready, clock, fake):
+    store_post(ready, post_of(channels=["instagram"], first_comment="Read more"))
+    arrived, go_on = fake.hold("comments")
+    async with running(ready, clock) as client:
+        await arrived.wait()
+        target = read_post(ready).target("instagram")
+        go_on.set()
+        await settled(client)
+    assert (target.comment_status, target.comment_committed_at) == ("publishing", NOW)
+    assert parts(read_post(ready), "instagram")["comment"] == "published"
+
+
+async def test_a_stop_before_the_comment_leaves_the_rest_to_the_next_start(ready, clock, fake):
+    store_post(ready, post_of(channels=["facebook"], ai_generated=True, first_comment="Read more"))
+    arrived, go_on = fake.hold("edit")
+    async with running(ready, clock):
+        await arrived.wait()
+    post = read_post(ready)
+    assert states(post) == {"facebook": "published"}
+    assert parts(post, "facebook") == {"label": "publishing", "comment": "publishing"}
+    assert "comments" not in fake.kinds
+
+    go_on.set()
+    async with running(ready, clock) as client:
+        await settled(client)
+    assert parts(read_post(ready), "facebook") == {"label": "published", "comment": "published"}
+    assert (fake.kinds.count("photos"), fake.kinds.count("comments")) == (1, 1)
+
+
+async def test_after_a_crash_during_the_comment_it_is_not_sent_again(ready, clock, fake):
+    left = {"status": "published", "published_id": "media-9", "comment_status": "publishing"}
+    store_post(
+        ready,
+        post_of(channels=["instagram"], first_comment="Read more"),
+        instagram=left | {"comment_committed_at": NOW - 60},
+    )
+    async with running(ready, clock) as client:
+        await settled(client)
+    target = read_post(ready).target("instagram")
+    assert fake.calls == []
+    assert target.comment_status == "unknown"
+    assert target.comment_error == f"The service stopped while it added the comment. {MAYBE_THERE}"
+
+
+async def test_what_is_left_to_add_needs_the_connection(ready, clock, fake):
+    left = {"status": "published", "published_id": "1_2", "label_status": "publishing"}
+    store_post(
+        ready,
+        post_of(channels=["facebook"], ai_generated=True, first_comment="Read more"),
+        facebook=left | {"comment_status": "publishing"},
+    )
+    with stored(ready) as store:
+        store.disconnect("acme")
+    async with running(ready, clock) as client:
+        await settled(client)
+    post = read_post(ready)
+    assert parts(post, "facebook") == {"label": "failed", "comment": "failed"}
+    target = post.target("facebook")
+    expected = "Facebook is not connected for this tenant."
+    assert (target.label_error, target.comment_error) == (expected, expected)
+
+
+@pytest.mark.parametrize("crashed", [False, True])
+async def test_without_the_id_of_the_post_nothing_can_be_added(ready, clock, fake, crashed):
+    post = post_of(channels=["instagram"], first_comment="Read more")
+    if crashed:
+        fake.statuses["container-9"] = ["PUBLISHED"]
+        sent = {"status": "publishing", "committed_at": NOW - 60, "container_id": "container-9"}
+        store_post(ready, post, instagram=sent)
+    else:
+        fake.answer("media_publish", LOST)
+        fake.statuses["container-1"] = ["FINISHED", "FINISHED", "PUBLISHED"]
+        store_post(ready, post)
+    async with running(ready, clock) as client:
+        await settled(client)
+    target = read_post(ready).target("instagram")
+    assert (target.status, target.comment_status) == ("published", "failed")
+    expected = "Meta did not tell the id of the post, so nothing can be added to it."
+    assert target.comment_error == expected
+    assert "comments" not in fake.kinds
 
 
 @pytest.mark.parametrize(
@@ -310,7 +480,7 @@ async def test_a_fault_of_the_service_leaves_a_status_and_a_trace(
 
     monkeypatch.setattr(scheduler_module.meta.Instagram, "prepare", broken)
     monkeypatch.setattr(scheduler_module.meta.Facebook, "publish", broken)
-    store_post(ready, post_of())
+    store_post(ready, post_of(first_comment="Read more"))
     async with running(ready, clock) as client:
         await settled(client)
     post = read_post(ready)
@@ -318,6 +488,22 @@ async def test_a_fault_of_the_service_leaves_a_status_and_a_trace(
     assert post.target("instagram").error == "The service failed before it published anything."
     assert post.target("facebook").error == f"The service failed while it published. {MAYBE_OUT}"
     assert len([record for record in caplog.records if record.exc_info]) == 2
+
+
+async def test_a_fault_while_the_comment_is_added_leaves_a_status_too(
+    ready, clock, fake, monkeypatch, caplog
+):
+    async def broken(self, *arguments):
+        raise ValueError("a bug")
+
+    monkeypatch.setattr(scheduler_module.meta.Instagram, "comment", broken)
+    store_post(ready, post_of(channels=["instagram"], first_comment="Read more"))
+    async with running(ready, clock) as client:
+        await settled(client)
+    target = read_post(ready).target("instagram")
+    assert (target.status, target.comment_status) == ("published", "unknown")
+    assert target.comment_error == f"The service failed while it added the comment. {MAYBE_THERE}"
+    assert len([record for record in caplog.records if record.exc_info]) == 1
 
 
 async def test_the_scheduler_outlives_a_failure(ready, clock, fake, monkeypatch, caplog):
@@ -381,6 +567,21 @@ async def test_a_failure_is_told_once(ready, clock, fake, mails):
     assert {target.notified_at for target in read_post(ready).targets} == {NOW}
 
 
+@pytest.mark.parametrize("comment", ["published", "failed"])
+async def test_what_a_post_misses_is_told_in_one_mail(ready, clock, fake, mails, comment):
+    fake.answer("edit", failure(400, 100, "No"))
+    if comment == "failed":
+        fake.answer("comments", failure(400, 10, "No"))
+    store_post(ready, post_of(channels=["facebook"], ai_generated=True, first_comment="Read more"))
+    async with running(ready, clock) as client:
+        await settled(client)
+        for _ in range(2):
+            client.app.state.scheduler.tick()
+            await settled(client)
+    assert parts(read_post(ready), "facebook") == {"label": "failed", "comment": comment}
+    assert mails.told == [("po_1", "facebook", "published", "team@acme.example")]
+
+
 async def test_a_mail_that_does_not_go_out_is_tried_again_after_a_pause(
     ready, clock, fake, mails, caplog
 ):
@@ -425,8 +626,9 @@ async def test_the_log_holds_no_secret_no_text_and_no_url(ready, clock, fake, ca
     caplog.set_level(logging.DEBUG)
     fake.answer("media", LOST, failure(400, 190, f"Malformed token {TOKEN} at {KEPT}"))
     fake.answer("feed", LOST)
-    store_post(ready, post_of(slides=2))
-    store_post(ready, replace(post_of("po_2"), text="Another text"))
+    fake.answer("comments", LOST)
+    store_post(ready, post_of(slides=2, first_comment="Read more"))
+    store_post(ready, replace(post_of("po_2"), text="Another text", first_comment="Read more"))
     async with running(ready, clock) as client:
         await settled(client)
         await client.get("/v1/posts", headers=ACME)
@@ -439,7 +641,9 @@ async def test_the_log_holds_no_secret_no_text_and_no_url(ready, clock, fake, ca
         feed_token = store.feed_token("acme")
     secrets = (TOKEN, PAGE_TOKEN, ready.token_key, ready.assets_keep_key, feed_token)
     assert not any(secret in logged for secret in secrets)
-    assert not any(part in logged for part in ("https://", "First line", "And the rest"))
+    assert "Not added tenant=acme" in logged
+    texts = ("https://", "First line", "And the rest", "Read more")
+    assert not any(part in logged for part in texts)
 
 
 async def test_the_lines_of_a_post_do_not_carry_the_id_of_the_request(ready, clock, fake, caplog):
