@@ -30,6 +30,10 @@ def output(number, tenant="acme"):
     return f"https://files.example/o/{tenant}/{str(number) * 32}/demo-card_4x5_1a2b3c4d.png"
 
 
+def film(number, tenant="acme"):
+    return f"https://files.example/o/{tenant}/{str(number) * 32}/video_1a2b3c4d.mp4"
+
+
 def at(seconds, hours=1):
     """A time after NOW, the way a client in another zone writes it."""
     return datetime.fromtimestamp(NOW + seconds, timezone(timedelta(hours=hours))).isoformat()
@@ -86,6 +90,7 @@ async def test_a_planned_post_waits_and_its_media_are_kept(client, fake, fake_as
         "permalink": None,
         "error": None,
         "ai_label": None,
+        "cover": None,
         "comment": None,
     }
     assert post == {
@@ -93,6 +98,7 @@ async def test_a_planned_post_waits_and_its_media_are_kept(client, fake, fake_as
         "text": "Hi",
         "publish_at": utc(HOUR),
         "media": [FakeAssets.url_of("acme", output(number)) for number in (1, 2)],
+        "cover": "",
         "alt_texts": ["", ""],
         "ai_generated": False,
         "collaborators": [],
@@ -148,6 +154,87 @@ async def test_the_optional_fields_come_back_and_reach_meta(client, fake):
     assert fake.bodies("comments") == [{"message": "Read more"}] * 2
 
 
+async def test_a_video_goes_out_as_a_reel_with_its_cover(client, fake, fake_assets):
+    fields = {"ai_generated": True, "place_id": "42", "first_comment": "Read more"}
+    post = await create(client, media=[film(1)], cover=output(2), **fields)
+    video, cover = (FakeAssets.url_of("acme", url) for url in (film(1), output(2)))
+    assert (post["media"], post["cover"], post["alt_texts"]) == ([video], cover, [""])
+    kept = [(call.url, call.until) for call in fake_assets.calls]
+    assert kept == [(film(1), NOW + 7 * DAY), (output(2), NOW + 7 * DAY)]
+    timeouts = [request.extensions["timeout"]["read"] for request in fake_assets.requests]
+    assert timeouts == [100, 20]
+    assert statuses(post) == {"instagram": "publishing", "facebook": "publishing"}
+
+    await settled(client)
+    done = await fetch(client, post["id"])
+    assert statuses(done) == {"instagram": "published", "facebook": "published"}
+    instagram, facebook = done["targets"]
+    added = {"status": "published", "error": None}
+    parts = ("ai_label", "cover", "comment")
+    assert [instagram[part] for part in parts] == [None, None, added]
+    assert [facebook[part] for part in parts] == [None, added, added]
+    assert facebook["permalink"] == f"https://www.facebook.com/{facebook['published_id']}"
+
+    (reel,) = fake.bodies("media")
+    assert (reel["video_url"], reel["cover_url"], reel["location_id"]) == (video, cover, "42")
+    (upload,) = [call for call in fake.calls if call.kind == "upload"]
+    assert upload.request.headers["file_url"] == video
+    (finish,) = fake.bodies("finish")
+    assert (finish["description"], finish["place"]) == ("Hello", "42")
+    assert [str(call.request.url) for call in fake.calls if call.kind == "file"] == [cover]
+    assert fake.bodies("edit") == []
+
+
+@pytest.mark.parametrize(
+    ("facts", "message"),
+    [
+        ({"seconds": 90, "width": 540, "height": 960}, None),
+        ({"width": 960, "height": 540}, None),
+        ({"width": 1366, "height": 768}, None),
+        ({"width": 1080, "height": 1350}, None),
+        (
+            {"seconds": 90.5},
+            "media: Facebook takes a video of at most 90 seconds, and this one has 90.5. It can go "
+            "to Instagram alone.",
+        ),
+        (
+            {"width": 1080, "height": 2340},
+            "media: Facebook takes a video from 9:16 to 16:9 only, and this one has 1080 x 2340 "
+            "pixels. It can go to Instagram alone.",
+        ),
+        (
+            {"width": 1920, "height": 800},
+            "media: Facebook takes a video from 9:16 to 16:9 only, and this one has 1920 x 800 ",
+        ),
+        (
+            {"width": 360, "height": 640},
+            "media: Facebook takes a video of at least 540 pixels on the shorter side, and this "
+            "one has 360 x 640 pixels. It can go to Instagram alone.",
+        ),
+        (
+            {"width": 854, "height": 480},
+            "media: Facebook takes a video of at least 540 pixels on the shorter side, and this "
+            "one has 854 x 480 pixels.",
+        ),
+    ],
+)
+async def test_the_limits_of_facebook_hold_for_facebook_only(client, fake_assets, facts, message):
+    fake_assets.video |= facts
+    planned = {"media": [film(1)], "publish_at": at(HOUR)}
+    response = await client.post("/v1/posts", json=draft(**planned), headers=ACME)
+    if message is None:
+        assert response.status_code == 201, response.text
+        return
+    assert response.status_code == 400
+    assert response.json()["error"].startswith(message)
+    post = await create(client, channels=["instagram"], **planned)
+    # A change must not get around it.
+    path = f"/v1/posts/{post['id']}"
+    changed = await client.patch(path, json={"channels": ["facebook"]}, headers=ACME)
+    assert (changed.status_code, changed.json()) == (400, response.json())
+    assert await fetch(client, post["id"]) == post
+
+
 @pytest.mark.parametrize(
     ("publish_at", "seconds"),
     [
@@ -188,6 +275,16 @@ async def test_a_time_with_an_offset_is_taken(client, publish_at, seconds):
         ({"media": ["https://files.example/o/acme/../studio/x/a.png"]}, "media: Every entry must"),
         ({"media": ["https://files.example/o/acme/x/card.png?a=b"]}, "media: Every entry must be"),
         ({"media": ["https://elsewhere.example/o/acme/x/card.png"]}, "media: Every entry must be"),
+        ({"media": [film(1, "studio")]}, "media: Every entry must be the URL of a PNG that this"),
+        ({"media": [film(1).replace(".mp4", ".mov")]}, "media: Every entry must be the URL of a"),
+        ({"media": [film(1), output(2)]}, "media: A video is a post of its own, without images or"),
+        ({"media": [film(1), film(1)]}, "media: A video is a post of its own, without images or"),
+        ({"media": [film(1)], "alt_texts": ["A film"]}, "alt_texts: Only images have them, and "),
+        ({"media": [film(1)], "alt_texts": ["", ""]}, "alt_texts: Give one per image, so 1 in "),
+        ({"cover": output(2)}, "cover: Only a video has one, and this post shows images."),
+        ({"media": [film(1)], "cover": film(2)}, "cover: It must be the URL of a PNG that this "),
+        ({"media": [film(1)], "cover": output(2, "studio")}, "cover: It must be the URL of a PNG"),
+        ({"media": [film(1)], "cover": None}, "cover: Input should be a valid string."),
         ({"alt_texts": ["One", "Two"]}, "alt_texts: Give one per image, so 1 in this post, and an"),
         ({"alt_texts": ["x" * 1001]}, "alt_texts.0: String should have at most 1000 characters."),
         ({"alt_texts": None}, "alt_texts: Input should be a valid list."),
@@ -261,6 +358,42 @@ async def test_without_kept_media_there_is_no_post(client, fake_assets, answer, 
     response = await client.post(
         "/v1/posts", json=draft(media=[output(1), output(2)]), headers=ACME
     )
+    assert response.status_code == status
+    assert response.json()["error"].startswith(message)
+    assert (await client.get("/v1/posts", headers=ACME)).json()["posts"] == []
+
+
+EXPIRED = httpx.Response(404, json={"ok": False, "error": "The file has expired."})
+VIDEO_KEPT = {"url": "https://files.example/p/1.mp4", "expires_at": 1}
+FACTS = {"seconds": 12.5, "width": 1080, "height": 1920}
+
+
+@pytest.mark.parametrize(
+    ("answers", "status", "message"),
+    [
+        ([EXPIRED], 400, "media: The video cannot be used. The file has expired."),
+        (
+            [httpx.Response(200, json=VIDEO_KEPT | {"video": FACTS}), EXPIRED],
+            400,
+            "cover: The image cannot be used. The file has expired.",
+        ),
+        ([httpx.Response(200, json=VIDEO_KEPT)], 503, "The storage of the media is not available"),
+        (
+            [httpx.Response(200, json=VIDEO_KEPT | {"video": FACTS | {"width": 0}})],
+            503,
+            "The storage of the media is not available",
+        ),
+        (
+            [httpx.Response(200, json=VIDEO_KEPT | {"video": FACTS | {"seconds": None}})],
+            503,
+            "The storage of the media is not available",
+        ),
+    ],
+)
+async def test_without_a_kept_video_there_is_no_post(client, fake_assets, answers, status, message):
+    fake_assets.answer(*answers)
+    body = draft(media=[film(1)], cover=output(2))
+    response = await client.post("/v1/posts", json=body, headers=ACME)
     assert response.status_code == status
     assert response.json()["error"].startswith(message)
     assert (await client.get("/v1/posts", headers=ACME)).json()["posts"] == []
@@ -360,6 +493,7 @@ async def test_a_post_of_another_tenant_does_not_exist(client):
     for headers in (bearer("studio-key"), bearer(INTERNAL_KEY, "studio")):
         for response in (
             await client.get(path, headers=headers),
+            await client.get(f"{path}/insights", headers=headers),
             await client.patch(path, json={"text": "Mine"}, headers=headers),
             await client.delete(path, headers=headers),
         ):
@@ -379,6 +513,7 @@ async def test_every_route_needs_a_key_of_a_tenant_that_may_publish(client, key)
         await client.post("/v1/posts", json=draft(), headers=headers),
         await client.get("/v1/posts", headers=headers),
         await client.get(path, headers=headers),
+        await client.get(f"{path}/insights", headers=headers),
         await client.patch(path, json={"text": "Hi"}, headers=headers),
         await client.delete(path, headers=headers),
     ):
@@ -455,6 +590,51 @@ async def test_an_alt_text_stays_with_its_image(client):
     assert changed.json()["post"]["alt_texts"] == ["Only"]
 
 
+async def test_a_cover_can_be_given_swapped_and_taken_away(client, fake_assets):
+    post = await create(client, publish_at=at(HOUR), media=[film(1)])
+    path = f"/v1/posts/{post['id']}"
+
+    async def change(**changes):
+        fake_assets.calls.clear()
+        response = await client.patch(path, json=changes, headers=ACME)
+        assert response.status_code == 200, response.text
+        return response.json()["post"], [call.url for call in fake_assets.calls]
+
+    covered, asked = await change(cover=output(2))
+    assert covered == post | {"cover": FakeAssets.url_of("acme", output(2))}
+    assert asked == [film(1), output(2)]
+    # An answer can be sent back as it is.
+    same = {name: covered[name] for name in ("media", "cover", "alt_texts")}
+    assert (await change(**same))[0] == covered
+    later, asked = await change(publish_at=at(5 * DAY))
+    assert (later["cover"], asked) == (covered["cover"], [film(1), output(2)])
+    swapped, _ = await change(cover=output(3))
+    assert swapped["cover"] == FakeAssets.url_of("acme", output(3))
+    bare, asked = await change(cover="")
+    assert (bare["cover"], bare["media"], asked) == ("", post["media"], [film(1)])
+
+
+async def test_images_and_a_video_can_take_the_place_of_each_other(client):
+    post = await create(client, publish_at=at(HOUR), media=[output(1)], alt_texts=["A red card"])
+    path = f"/v1/posts/{post['id']}"
+    film_with_cover = {"media": [film(1)], "cover": output(2)}
+    changed = await client.patch(path, json=film_with_cover, headers=ACME)
+    assert changed.json()["post"]["media"] == [FakeAssets.url_of("acme", film(1))]
+    assert changed.json()["post"]["alt_texts"] == [""]
+
+    refused = await client.patch(path, json={"media": [output(1)]}, headers=ACME)
+    assert refused.status_code == 400
+    assert refused.json()["error"] == (
+        "cover: Only a video has one, and this post shows images. An empty text removes it."
+    )
+    # The kept copy of the video is no cover.
+    kept = changed.json()["post"]["media"][0]
+    refused = await client.patch(path, json={"cover": kept}, headers=ACME)
+    assert refused.json()["error"].startswith("cover: It must be the URL of a PNG")
+    changed = await client.patch(path, json={"media": [output(1)], "cover": ""}, headers=ACME)
+    assert (changed.json()["post"]["media"], changed.json()["post"]["cover"]) == (post["media"], "")
+
+
 async def test_channels_can_be_changed(client):
     post = await create(client, publish_at=at(HOUR), channels=["facebook"])
     path = f"/v1/posts/{post['id']}"
@@ -467,8 +647,8 @@ async def test_channels_can_be_changed(client):
     [
         (
             {},
-            "Give at least one of text, channels, media, alt_texts, ai_generated, collaborators, "
-            "place_id, first_comment, publish_at.",
+            "Give at least one of text, channels, media, cover, alt_texts, ai_generated, "
+            "collaborators, place_id, first_comment, publish_at.",
         ),
         ({"text": ""}, "text: String should have at least 1 character."),
         ({"text": None}, "text: Input should be a valid string."),

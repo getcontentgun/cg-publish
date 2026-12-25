@@ -7,7 +7,7 @@ from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
 
 from app.config import Settings
-from app.store import COMMENT, FAILED, LABEL, PUBLISHED, UNKNOWN, Claim, Connection
+from app.store import COMMENT, COVER, FAILED, LABEL, PUBLISHED, UNKNOWN, Claim, Connection
 from app.times import LOCAL_ZONE, local
 
 logger = logging.getLogger(__name__)
@@ -117,6 +117,7 @@ MAILS = {
 }
 MISSING = {
     LABEL: ("  KI-Label: {error}", "  AI label: {error}"),
+    COVER: ("  Titelbild: {error}", "  Cover: {error}"),
     COMMENT: (
         "  Erster Kommentar: {error}\n  Text des Kommentars: {comment}",
         "  First comment: {error}\n  Text of the comment: {comment}",

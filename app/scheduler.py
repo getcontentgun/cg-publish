@@ -4,17 +4,15 @@ import logging
 from collections.abc import Awaitable, Coroutine
 from typing import Any, TypeVar
 
-import httpx
-
 from app import meta
-from app.auth import NOT_ENABLED
+from app.accounts import Accounts, NotPossible
 from app.config import Settings
 from app.crypto import SealError
 from app.notify import Notifier
 from app.store import (
     COMMENT,
+    COVER,
     FAILED,
-    INSTAGRAM,
     LABEL,
     PUBLISHED,
     PUBLISHING,
@@ -23,24 +21,21 @@ from app.store import (
     Post,
     Store,
 )
-from app.tenants import Tenants
 from app.times import DAY_S, Clock
 
 logger = logging.getLogger(__name__)
 
 INTERVAL_S = 30.0
-# Targets at a time. Each one sends up to meta.CONCURRENCY requests, and the client has 100
-# connections.
+# Targets at a time. One with images sends up to meta.CONCURRENCY requests, one with a video a
+# single one, and the client has 100 connections. Meta works on a video for minutes, so videos are
+# counted apart, and no post with images has to wait for them.
 CONCURRENCY = 8
+VIDEO_CONCURRENCY = 16
 MAIL_PAUSE_S = 10 * 60
 MAYBE_OUT = "The post may be out all the same, so look at the account before you create it again."
 MAYBE_THERE = "It may be there all the same, so look at the post before you add it by hand."
 
 Result = TypeVar("Result")
-
-
-class NotPossible(Exception):
-    """Why a target cannot be published, in a sentence, before anything was asked of Meta."""
 
 
 class Scheduler:
@@ -53,19 +48,18 @@ class Scheduler:
         self,
         *,
         store: Store,
-        tenants: Tenants,
-        client: httpx.AsyncClient,
+        accounts: Accounts,
         notifier: Notifier,
         config: Settings,
         clock: Clock,
     ):
         self._store = store
-        self._tenants = tenants
-        self._client = client
+        self._accounts = accounts
         self._notifier = notifier
         self._config = config
         self._clock = clock
         self._slots = asyncio.Semaphore(CONCURRENCY)
+        self._video_slots = asyncio.Semaphore(VIDEO_CONCURRENCY)
         self._sending: set[asyncio.Task] = set()
         self._mail_pauses: dict[tuple[str, str], tuple[int, int]] = {}
         self._telling = False
@@ -131,10 +125,10 @@ class Scheduler:
         return await asyncio.shield(task)
 
     async def _publish(self, claim: Claim) -> None:
-        async with self._slots:
+        async with self._slots if claim.post.video is None else self._video_slots:
             try:
                 self._check_late(claim)
-                channel = await self._channel(claim)
+                channel = await self._accounts.open(claim.post.tenant, claim.channel)
                 prepared = await channel.prepare(_content(claim.post))
             except (NotPossible, SealError, meta.GraphError) as error:
                 self._give_up(claim, FAILED, str(error))
@@ -148,9 +142,12 @@ class Scheduler:
             self._store.update_target(
                 claim, now, container_id=prepared.container_id, committed_at=now
             )
-            published = await self._to_the_end(self._send(claim, channel, prepared))
-            if published is not None:
-                await self._complete(published, channel)
+            sent = await self._to_the_end(self._send(claim, channel, prepared))
+            if sent is not None and prepared.settles_later:
+                # Not to the end: the next start can ask for it as well.
+                sent = await self._settled(claim, channel.outcome(prepared.container_id))
+            if sent is not None:
+                await self._complete(sent, channel)
 
     def _check_late(self, claim: Claim) -> None:
         tolerance = self._config.late_tolerance_minutes
@@ -160,28 +157,22 @@ class Scheduler:
                 "due."
             )
 
-    async def _channel(self, claim: Claim) -> meta.Instagram | meta.Facebook:
-        name = claim.post.tenant
-        tenant = self._tenants.find(name)
-        if tenant is None or not tenant.publish:
-            raise NotPossible(NOT_ENABLED)
-        connection, token = self._store.connection(name), self._store.token(name)
-        accounts = {} if connection is None else {a.channel: a.id for a in connection.channels}
-        if token is None or claim.channel not in accounts:
-            raise NotPossible(f"{claim.channel.capitalize()} is not connected for this tenant.")
-        graph = meta.Graph(self._client, version=self._config.graph_api_version, token=token)
-        account_id = accounts[claim.channel]
-        if claim.channel == INSTAGRAM:
-            return meta.Instagram(graph, account_id)
-        return meta.Facebook(await meta.as_page(graph, account_id), account_id)
-
     async def _send(
         self, claim: Claim, channel: meta.Instagram | meta.Facebook, prepared: meta.Prepared
     ) -> Claim | None:
-        """Sends the request that publishes and stores what became of it. The target as it is once
-        its post is out, or None if it is not."""
+        """Sends the request that publishes and stores what became of it, unless that has to be
+        asked for later."""
+        return await self._settled(
+            claim, channel.publish(prepared), known=not prepared.settles_later
+        )
+
+    async def _settled(
+        self, claim: Claim, answer: Awaitable[str | None], *, known: bool = True
+    ) -> Claim | None:
+        """Stores what became of a target that was sent, by an answer that is the id of its post or
+        a failure. The target as it is then, or None if its post is not out."""
         try:
-            published_id = await channel.publish(prepared)
+            published_id = await answer
         except meta.GraphError as error:
             if error.unclear:
                 self._give_up(claim, UNKNOWN, f"{error.message} {MAYBE_OUT}")
@@ -192,21 +183,23 @@ class Scheduler:
             logger.exception("Publishing failed for tenant=%s", claim.post.tenant)
             self._give_up(claim, UNKNOWN, f"The service failed while it published. {MAYBE_OUT}")
             return None
-        return self._is_out(claim, published_id)
+        return self._is_out(claim, published_id) if known else claim
 
     async def _settle(self, claim: Claim) -> None:
-        """Finds out about a target that was sent right before the service stopped. Only Instagram
-        can be asked."""
-        container_id = claim.target.container_id
-        try:
-            if claim.channel == INSTAGRAM and container_id is not None:
-                channel = await self._channel(claim)
-                if await channel.was_published(container_id, meta.CONFIRM_DELAYS_S):
-                    await self._complete(self._is_out(claim, None), channel)
-                    return
-        except (NotPossible, SealError) as error:
-            logger.info("Cannot ask for a container of tenant=%s: %s", claim.post.tenant, error)
-        self._give_up(claim, UNKNOWN, f"The service stopped while it published. {MAYBE_OUT}")
+        """Finds out about a target that was sent right before the service stopped. Images on
+        Facebook have nothing to ask for."""
+        container_id, channel = claim.target.container_id, None
+        if container_id is not None:
+            try:
+                channel = await self._accounts.open(claim.post.tenant, claim.channel)
+            except (NotPossible, SealError, meta.GraphError) as error:
+                logger.info("Cannot ask for a post of tenant=%s: %s", claim.post.tenant, error)
+        if channel is None:
+            self._give_up(claim, UNKNOWN, f"The service stopped while it published. {MAYBE_OUT}")
+            return
+        published = await self._settled(claim, channel.outcome(container_id))
+        if published is not None:
+            await self._complete(published, channel)
 
     async def _catch_up(self, claim: Claim) -> None:
         """Gives a post that is out the parts that a stop has kept from it, but no comment that was
@@ -216,7 +209,7 @@ class Scheduler:
             self._misses(claim, COMMENT, UNKNOWN, message)
             return
         try:
-            channel = await self._channel(claim)
+            channel = await self._accounts.open(claim.post.tenant, claim.channel)
         except (NotPossible, SealError, meta.GraphError) as error:
             for part in claim.target.owed:
                 self._misses(claim, part, FAILED, str(error))
@@ -236,6 +229,9 @@ class Scheduler:
             self._store.update_target(claim, self._now(), permalink=permalink)
         if LABEL in target.owed:
             await self._add(claim, LABEL, channel.label(target.published_id))
+        if COVER in target.owed:
+            cover = channel.cover(target.container_id, claim.post.cover.url)
+            await self._add(claim, COVER, cover)
         if COMMENT in target.owed:
             now = self._now()
             self._store.update_target(claim, now, comment_committed_at=now)
@@ -339,9 +335,15 @@ class Scheduler:
 
 
 def _content(post: Post) -> meta.Content:
+    if post.video is None:
+        images = tuple(meta.Image(medium.url, medium.alt_text) for medium in post.media)
+        shown = {"images": images}
+    else:
+        cover_url = "" if post.cover is None else post.cover.url
+        shown = {"video": meta.Video(post.video.url, cover_url)}
     return meta.Content(
         text=post.text,
-        images=tuple(meta.Image(medium.url, medium.alt_text) for medium in post.media),
+        **shown,
         ai_generated=post.ai_generated,
         collaborators=post.collaborators,
         place_id=post.place_id,

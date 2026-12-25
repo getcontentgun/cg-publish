@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app import __version__, assets, meta
+from app.accounts import Accounts
 from app.config import Settings, check, settings
 from app.errors import register_exception_handlers
 from app.logs import configure_logging
@@ -29,15 +30,16 @@ async def lifespan(app: FastAPI):
         store.hold()
         store.check_tokens()
         async with meta.new_client() as graph_client, assets.new_client(config) as assets_client:
+            accounts = Accounts(store, app.state.tenants, graph_client, config.graph_api_version)
             scheduler = Scheduler(
                 store=store,
-                tenants=app.state.tenants,
-                client=graph_client,
+                accounts=accounts,
                 notifier=Notifier(config),
                 config=config,
                 clock=clock,
             )
             app.state.store = store
+            app.state.accounts = accounts
             app.state.posts = Posts(store, assets.Assets(assets_client), config, clock)
             app.state.scheduler = scheduler
             scheduler.start()

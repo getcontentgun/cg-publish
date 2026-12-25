@@ -11,14 +11,19 @@ from app.meta import (
     GraphError,
     Image,
     Instagram,
+    Numbers,
     Page,
+    Video,
     as_page,
     read_page,
 )
-from tests.fake_graph import INSTAGRAM_ID, PAGE_ID, PAGE_TOKEN, TOKEN, failure
+from tests.fake_graph import INSTAGRAM_ID, PAGE_ID, PAGE_TOKEN, PICTURE, TOKEN, failure
 
 TEXT = "First line\n\nThe rest of the caption"
 IMAGES = [f"https://files.example/p/acme/{number}/card.png" for number in range(1, 7)]
+VIDEO = Video("https://files.example/p/acme/1/video.mp4", "https://files.example/p/acme/2/a.png")
+REEL = Content(TEXT, video=VIDEO)
+POST_OF_REEL = f"{PAGE_ID}_post-of-video-1"
 
 LOST = httpx.ReadTimeout("no answer")
 BROKEN = httpx.RemoteProtocolError("Server disconnected")
@@ -211,7 +216,7 @@ async def test_the_token_is_in_the_header_and_nowhere_else(graph, fake, caplog, 
     logged = "\n".join(
         record.getMessage() for record in caplog.records if record.name.startswith(("app", "httpx"))
     )
-    assert "Asking Meta again" in logged
+    assert "Trying again" in logged
     assert not any(secret in logged for secret in (TOKEN, "https://", TEXT[:10]))
 
 
@@ -417,3 +422,223 @@ async def test_an_address_that_cannot_be_read_is_no_failure(graph, fake, caplog,
     fake.answer(kind, failure(400, 100))
     assert await channel_of(name, graph).permalink("post-1") is None
     assert [record.levelname for record in caplog.records] == ["INFO"]
+
+
+async def test_a_reel_on_instagram_has_every_field_on_its_container(graph, fake):
+    fields = {"ai_generated": True, "collaborators": ("partner",), "place_id": "42"}
+    instagram = Instagram(graph, INSTAGRAM_ID)
+    prepared = await instagram.prepare(Content(TEXT, video=VIDEO, **fields))
+    assert fake.bodies("media") == [
+        {
+            "media_type": "REELS",
+            "video_url": VIDEO.url,
+            "share_to_feed": True,
+            "cover_url": VIDEO.cover_url,
+            "caption": TEXT,
+            "is_ai_generated": True,
+            "collaborators": ["partner"],
+            "location_id": "42",
+        }
+    ]
+    assert await instagram.publish(prepared) == "media-2"
+    assert prepared.settles_later is False
+
+
+async def test_instagram_gets_half_an_hour_for_a_video(graph, fake):
+    fake.statuses["container-1"] = ["IN_PROGRESS"]
+    with pytest.raises(GraphError, match="still processing the media after 30 minutes"):
+        await Instagram(graph, INSTAGRAM_ID).prepare(REEL)
+    assert sum(fake.slept) == 1800
+
+
+async def test_a_reel_on_facebook_is_fetched_then_published_and_then_followed(graph, fake):
+    fake.fetched = ["uploading", "uploaded"]
+    fake.processed = ["processing", "processing", "published"]
+    facebook = Facebook(await as_page(graph, PAGE_ID), PAGE_ID)
+    fields = {"ai_generated": True, "collaborators": ("partner",), "place_id": "42"}
+    fake.calls.clear()
+    prepared = await facebook.prepare(Content(TEXT, video=VIDEO, **fields))
+    assert fake.kinds == ["start", "upload", "status", "status"]
+    assert fake.calls[0].path == f"{PAGE_ID}/video_reels"
+    headers = fake.calls[1].request.headers
+    assert (headers["authorization"], headers["file_url"]) == (f"OAuth {PAGE_TOKEN}", VIDEO.url)
+    assert (prepared.container_id, prepared.settles_later) == ("video-1", True)
+
+    fake.calls.clear()
+    assert await facebook.publish(prepared) is None
+    assert await facebook.outcome("video-1") == POST_OF_REEL
+    assert fake.kinds == ["finish", "status", "status", "status", "post_id"]
+    assert fake.calls[0].path == f"{PAGE_ID}/video_reels"
+    assert fake.calls[0].body == {
+        "video_id": "video-1",
+        "upload_phase": "finish",
+        "video_state": "PUBLISHED",
+        "description": TEXT,
+        "is_ai_generated": True,
+        "place": "42",
+    }
+
+
+async def test_an_upload_that_breaks_off_starts_over_with_a_new_video(graph, fake):
+    debug = {"retriable": True, "type": "PartialRequestError", "message": "Partial request"}
+    fake.answer("upload", LOST, httpx.Response(400, json={"debug_info": debug}))
+    fake.fetched = ["lost"]
+
+    async def recover(seconds):
+        fake.fetched = ["lost"] if len(fake.bodies("start")) < 3 else ["uploaded"]
+        await fake.sleep(seconds)
+
+    graph.sleep = recover
+    prepared = await Facebook(graph, PAGE_ID).prepare(REEL)
+    assert prepared.container_id == "video-4"
+    assert fake.kinds == ["start", "upload"] * 2 + ["start", "upload", "status"] * 2
+    uploads = [call.path for call in fake.calls if call.kind == "upload"]
+    assert uploads == ["video-1", "video-2", "video-3", "video-4"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        (
+            httpx.Response(
+                400,
+                json={
+                    "debug_info": {
+                        "retriable": False,
+                        "type": "ProcessingFailedError",
+                        "message": f"Request processing failed for {VIDEO.url}",
+                    }
+                },
+            ),
+            "Meta rejected the request (HTTP 400): Request processing failed for [redacted].",
+        ),
+        (httpx.Response(200, json={"success": False}), "Meta did not take the video."),
+    ],
+)
+async def test_an_upload_that_is_refused_is_not_repeated(graph, fake, answer, message):
+    fake.answer("upload", answer)
+    with pytest.raises(GraphError) as caught:
+        await Facebook(graph, PAGE_ID).prepare(REEL)
+    assert (caught.value.message, caught.value.unclear) == (message, False)
+    assert fake.kinds == ["start", "upload"]
+
+
+@pytest.mark.parametrize(
+    ("state", "message"),
+    [
+        (
+            f"broken Resolution of {VIDEO.url} too low. It must be 540p",
+            "Facebook could not process the video: Resolution of [redacted] too low. "
+            "It must be 540p.",
+        ),
+        ("uploaded No sound", "Facebook could not process the video: No sound."),
+        ("broken", "Facebook could not process the video."),
+        ("refused", "Facebook could not process the video."),
+    ],
+)
+async def test_a_video_that_facebook_cannot_use_tells_why(graph, fake, state, message):
+    fake.videos["video-9"] = ["processing", state]
+    with pytest.raises(GraphError) as caught:
+        await Facebook(graph, PAGE_ID).outcome("video-9")
+    error = caught.value
+    assert (error.message, error.unclear, error.temporary) == (message, False, False)
+
+
+@pytest.mark.parametrize("state", ["processing", "draft"])
+async def test_a_reel_that_is_not_out_in_the_end_is_left_open(graph, fake, state):
+    fake.answer("status", LOST, failure(500, 2), failure(400, 100))
+    fake.videos["video-9"] = [state]
+    with pytest.raises(GraphError, match="still processing the video after 30 minutes") as caught:
+        await Facebook(graph, PAGE_ID).outcome("video-9")
+    assert caught.value.unclear is True
+    assert sum(fake.slept) == 1800
+
+
+async def test_a_video_that_facebook_never_gets_is_not_published(graph, fake):
+    fake.fetched = ["uploading"]
+    with pytest.raises(GraphError, match="still fetching the video after 30 minutes") as caught:
+        await Facebook(graph, PAGE_ID).prepare(REEL)
+    assert (caught.value.unclear, fake.kinds.count("start")) == (False, 1)
+
+
+@pytest.mark.parametrize("answer", [failure(400, 100), httpx.Response(200, json={"id": "1"})])
+async def test_a_reel_whose_post_is_not_named_goes_by_its_video(graph, fake, answer):
+    fake.videos["video-9"] = ["published"]
+    fake.answer("post_id", answer)
+    facebook = Facebook(graph, PAGE_ID)
+    assert await facebook.outcome("video-9") == "video-9"
+    assert await facebook.permalink("video-9") == "https://www.facebook.com/reel/video-9/"
+    # Its numbers need the post, which can be named later.
+    fake.calls.clear()
+    assert (await facebook.numbers("video-9")).views == 310
+    assert fake.kinds == ["post_id", "insights", "reactions"]
+    assert fake.calls[1].path == f"{PAGE_ID}_post-of-video-9/insights"
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        (LOST, None),
+        (BROKEN, None),
+        (failure(500, 2), None),
+        (failure(400, -1, error_subcode=2207001), None),
+        (httpx.Response(200, text="no JSON"), None),
+        (UNREACHED, "Meta could not be reached."),
+        (failure(400, 368, "Abusive"), "Meta rejected the request (HTTP 400, code 368): Abusive."),
+        (httpx.Response(200, json={"success": False}), "Facebook did not take the post."),
+    ],
+    ids=str,
+)
+async def test_a_reel_is_published_once_and_only_a_refusal_is_final(graph, fake, answer, message):
+    facebook = Facebook(graph, PAGE_ID)
+    prepared = await facebook.prepare(REEL)
+    fake.answer("finish", answer)
+    if message is None:
+        assert await facebook.publish(prepared) is None
+    else:
+        with pytest.raises(GraphError) as caught:
+            await facebook.publish(prepared)
+        assert (caught.value.message, caught.value.unclear) == (message, False)
+    assert fake.kinds.count("finish") == 1
+
+
+async def test_facebook_gets_a_cover_as_a_file(graph, fake):
+    fake.answer("file", UNREACHED, httpx.Response(503))
+    fake.answer("thumbnails", failure(500, 2))
+    await Facebook(graph, PAGE_ID).cover("video-1", VIDEO.cover_url)
+    assert fake.kinds == ["file"] * 3 + ["thumbnails"] * 2
+    fetched, sent = fake.calls[0], fake.calls[-1]
+    assert "authorization" not in fetched.request.headers
+    assert str(fetched.request.url) == VIDEO.cover_url
+    assert sent.path == "video-1/thumbnails"
+    assert PICTURE in sent.request.content and b'name="is_preferred"' in sent.request.content
+
+
+async def test_a_cover_that_is_gone_is_told(graph, fake):
+    fake.answer("file", httpx.Response(404))
+    with pytest.raises(GraphError) as caught:
+        await Facebook(graph, PAGE_ID).cover("video-1", VIDEO.cover_url)
+    expected = "The file could not be fetched from the storage (HTTP 404)."
+    assert (caught.value.message, fake.kinds) == (expected, ["file"])
+
+
+async def test_the_numbers_of_a_post_have_one_name_on_both_channels(graph, fake):
+    assert await Instagram(graph, INSTAGRAM_ID).numbers("media-1") == Numbers(
+        views=1520, reach=1103, likes=48, comments=5, shares=9, saves=12
+    )
+    assert await Facebook(graph, PAGE_ID).numbers(POST_OF_REEL) == Numbers(
+        views=310, reach=280, likes=14, comments=0, shares=1, saves=None
+    )
+    assert fake.kinds == ["insights", "insights", "reactions"]
+    asked = fake.calls[-1].body["fields"].split(",")
+    assert asked[0] == "reactions.limit(0).summary(true)"
+
+
+async def test_a_number_that_meta_does_not_name_is_not_zero(graph, fake):
+    fake.totals = {"views": 7}
+    fake.reactions = {"comments": {"data": []}, "shares": "many"}
+    assert await Instagram(graph, INSTAGRAM_ID).numbers("media-1") == Numbers(views=7)
+    assert await Facebook(graph, PAGE_ID).numbers(POST_OF_REEL) == Numbers()
+    for odd in ({"data": None}, {"data": ["views"]}, {"data": [{"name": "views"}]}):
+        fake.answer("insights", httpx.Response(200, json=odd))
+        assert await Instagram(graph, INSTAGRAM_ID).numbers("media-1") == Numbers()

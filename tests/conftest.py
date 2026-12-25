@@ -62,6 +62,16 @@ NOW = 1_798_100_000
 HOUR = 3600
 TEXT = "First line of the caption\n\nAnd the rest"
 KEPT = "https://files.example/p/acme/kept/card.png"
+UNTIL = NOW + 7 * 24 * HOUR
+VIDEO = Medium(
+    "https://files.example/o/acme/1/video_1a2b3c4d.mp4",
+    "https://files.example/p/acme/kept/video_1a2b3c4d.mp4",
+    UNTIL,
+    seconds=42.5,
+    width=1080,
+    height=1920,
+)
+COVER = Medium("https://files.example/o/acme/2/cover.png", KEPT, UNTIL)
 
 
 def key_hash(key: str) -> str:
@@ -134,7 +144,7 @@ def post_of(
         "created_at": NOW - HOUR,
         "updated_at": NOW - HOUR,
         "media": tuple(
-            Medium(f"https://files.example/o/acme/{number}/card.png", KEPT, NOW + 7 * 24 * HOUR)
+            Medium(f"https://files.example/o/acme/{number}/card.png", KEPT, UNTIL)
             for number in range(slides)
         ),
         "targets": tuple(Target(channel) for channel in channels),
@@ -183,7 +193,7 @@ def no_network(monkeypatch):
 
 @pytest.fixture
 def no_delays(monkeypatch):
-    for name in ("RETRY_DELAYS_S", "POLL_DELAYS_S", "CONFIRM_DELAYS_S"):
+    for name in ("RETRY_DELAYS_S", "POLL_DELAYS_S", "VIDEO_POLL_DELAYS_S", "CONFIRM_DELAYS_S"):
         monkeypatch.setattr(meta, name, (0.0,) * len(getattr(meta, name)))
 
 

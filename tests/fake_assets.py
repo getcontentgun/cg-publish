@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
@@ -21,6 +22,7 @@ class FakeAssets:
         self.calls: list[Kept] = []
         self.requests: list[httpx.Request] = []
         self.gate: asyncio.Event | None = None
+        self.video: dict[str, Any] = {"seconds": 42.5, "width": 1080, "height": 1920}
         self._queued: list[httpx.Response | Exception] = []
 
     def answer(self, *answers: httpx.Response | Exception) -> None:
@@ -45,5 +47,6 @@ class FakeAssets:
             if isinstance(queued, Exception):
                 raise queued
             return queued
-        url = self.url_of(tenant, body["url"])
-        return httpx.Response(200, json={"ok": True, "url": url, "expires_at": body["until"]})
+        kept = {"url": self.url_of(tenant, body["url"]), "expires_at": body["until"]}
+        video = {"video": self.video} if body["url"].endswith(".mp4") else {}
+        return httpx.Response(200, json={"ok": True} | kept | video)

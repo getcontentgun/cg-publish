@@ -30,8 +30,12 @@ UNKNOWN = "unknown"
 CANCELLED = "cancelled"
 
 LABEL = "label"
+COVER = "cover"
 COMMENT = "comment"
-PARTS = (LABEL, COMMENT)
+PARTS = (LABEL, COVER, COMMENT)
+
+# The cover of a video lies in post_media as well, in front of the media, which start at 1.
+COVER_POSITION = 0
 
 # One entry per version of the schema. An entry that was released stays as it is; a change is a
 # new entry.
@@ -95,6 +99,13 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "ALTER TABLE targets ADD COLUMN comment_committed_at BIGINT",
         "ALTER TABLE targets ADD COLUMN comment_error TEXT",
     ),
+    (
+        "ALTER TABLE post_media ADD COLUMN seconds DOUBLE PRECISION",
+        "ALTER TABLE post_media ADD COLUMN width INTEGER",
+        "ALTER TABLE post_media ADD COLUMN height INTEGER",
+        "ALTER TABLE targets ADD COLUMN cover_status TEXT",
+        "ALTER TABLE targets ADD COLUMN cover_error TEXT",
+    ),
 )
 
 
@@ -128,21 +139,25 @@ class Connection:
 
 @dataclass(frozen=True)
 class Medium:
-    """One picture of a post. source_url is the output it came as, url the copy that
-    contentgun-assets keeps for the post until expires_at."""
+    """One picture of a post, or its video. source_url is the output it came as, url the copy that
+    contentgun-assets keeps for the post until expires_at. Only a video has a length and a size."""
 
     source_url: str
     url: str
     expires_at: int
     alt_text: str = ""
+    seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
 
 
 @dataclass(frozen=True)
 class Target:
     """One channel of a post. committed_at is set right before the request that publishes: without
-    it nothing can be out. The AI label and the comment are parts that are added to a post that is
-    out, so before that they have no status. comment_committed_at is set right before the request
-    that adds the comment."""
+    it nothing can be out. container_id is what Meta can be asked for afterwards, the container on
+    Instagram and the video on Facebook. The AI label, the cover and the comment are parts that are
+    added to a post that is out, so before that they have no status. comment_committed_at is set
+    right before the request that adds the comment."""
 
     channel: str
     status: str = SCHEDULED
@@ -155,6 +170,8 @@ class Target:
     notified_at: int | None = None
     label_status: str | None = None
     label_error: str | None = None
+    cover_status: str | None = None
+    cover_error: str | None = None
     comment_status: str | None = None
     comment_committed_at: int | None = None
     comment_error: str | None = None
@@ -179,10 +196,20 @@ class Post:
     collaborators: Sequence[str] = ()
     place_id: str = ""
     first_comment: str = ""
+    cover: Medium | None = None
 
     @property
     def title(self) -> str:
         return self.text.partition("\n")[0].strip()
+
+    @property
+    def video(self) -> Medium | None:
+        return next((medium for medium in self.media if medium.seconds is not None), None)
+
+    @property
+    def files(self) -> tuple[Medium, ...]:
+        """Everything that is kept for the post."""
+        return self.media if self.cover is None else (*self.media, self.cover)
 
     def target(self, channel: str) -> Target:
         return next(target for target in self.targets if target.channel == channel)
@@ -201,10 +228,14 @@ class Claim:
 
     @property
     def parts(self) -> tuple[str, ...]:
-        """What is added to the post once it is out. Instagram takes the AI label with the post."""
+        """What is added to the post once it is out. Instagram takes the AI label and the cover with
+        the post, and Facebook takes the label with a video."""
         parts = []
-        if self.post.ai_generated and self.channel == FACEBOOK:
-            parts.append(LABEL)
+        if self.channel == FACEBOOK:
+            if self.post.ai_generated and self.post.video is None:
+                parts.append(LABEL)
+            if self.post.cover is not None:
+                parts.append(COVER)
         if self.post.first_comment:
             parts.append(COMMENT)
         return tuple(parts)
@@ -411,9 +442,11 @@ class Store:
                 post.first_comment,
             ),
         )
+        cover = [] if post.cover is None else [(COVER_POSITION, post.cover)]
         self._db.executemany(
-            """INSERT INTO post_media (post_id, position, source_url, url, expires_at, alt_text)
-            VALUES (?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO post_media (
+                post_id, position, source_url, url, expires_at, alt_text, seconds, width, height
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [
                 (
                     post.id,
@@ -422,8 +455,11 @@ class Store:
                     medium.url,
                     medium.expires_at,
                     medium.alt_text,
+                    medium.seconds,
+                    medium.width,
+                    medium.height,
                 )
-                for position, medium in enumerate(post.media, start=1)
+                for position, medium in (*cover, *enumerate(post.media, start=1))
             ],
         )
         self._db.executemany(
@@ -463,11 +499,15 @@ class Store:
     def _posts(self, condition: str, *values: object) -> list[Post]:
         """The posts that meet a condition on their table, with their media and targets."""
         chosen = f"SELECT id FROM posts WHERE {condition}"
-        media, targets = defaultdict(list), defaultdict(list)
+        media, covers, targets = defaultdict(list), {}, defaultdict(list)
         for row in self._db.execute(
             f"SELECT * FROM post_media WHERE post_id IN ({chosen}) ORDER BY position", values
         ):
-            media[row["post_id"]].append(_row_as(Medium, row))
+            medium = _row_as(Medium, row)
+            if row["position"] == COVER_POSITION:
+                covers[row["post_id"]] = medium
+            else:
+                media[row["post_id"]].append(medium)
         for row in self._db.execute(f"SELECT * FROM targets WHERE post_id IN ({chosen})", values):
             targets[row["post_id"]].append(_row_as(Target, row))
         rows = self._db.execute(
@@ -481,6 +521,7 @@ class Store:
                     "collaborators": tuple(row["collaborators"].split()),
                 },
                 media=tuple(media[row["id"]]),
+                cover=covers.get(row["id"]),
                 targets=tuple(
                     sorted(targets[row["id"]], key=lambda target: CHANNELS.index(target.channel))
                 ),
@@ -515,7 +556,8 @@ class Store:
         """The targets that are out, but were not given all their parts before the service
         stopped."""
         return self._claims(
-            "targets.label_status = 'publishing' OR targets.comment_status = 'publishing'"
+            """targets.label_status = 'publishing' OR targets.cover_status = 'publishing'
+            OR targets.comment_status = 'publishing'"""
         )
 
     def untold(self) -> list[Claim]:
@@ -526,7 +568,10 @@ class Store:
                 targets.status IN ('failed', 'unknown')
                 OR targets.comment_status IN ('failed', 'unknown')
                 OR (
-                    targets.label_status IN ('failed', 'unknown')
+                    (
+                        targets.label_status IN ('failed', 'unknown')
+                        OR targets.cover_status IN ('failed', 'unknown')
+                    )
                     AND COALESCE(targets.comment_status, '') <> 'publishing'
                 )
             )"""
@@ -576,8 +621,8 @@ def _row_as(kind: type, row: sqlite3.Row):
 
 
 def _doubles(post: Post, other: Post) -> bool:
-    """Whether a post with the same text would show the same pictures on one channel twice. What
-    failed or was cancelled shows nothing."""
+    """Whether a post with the same text would show the same media on one channel twice. What failed
+    or was cancelled shows nothing."""
     shown = {target.channel for target in other.targets if target.status not in (FAILED, CANCELLED)}
     return any(target.channel in shown for target in post.targets) and (
         [medium.source_url for medium in post.media]

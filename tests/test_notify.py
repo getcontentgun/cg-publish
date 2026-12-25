@@ -113,6 +113,7 @@ async def test_a_post_that_is_out_in_part_tells_what_to_add(tmp_path, server):
         status="published",
         permalink="https://www.facebook.com/1",
         label_error="Meta said no.",
+        cover_error="The file could not be fetched from the storage.",
         comment_error="Meta did not answer in time.",
     )
     post = post_of(targets=(target,), first_comment="Read more", publish_at=WINTER)
@@ -127,6 +128,7 @@ async def test_a_post_that_is_out_in_part_tells_what_to_add(tmp_path, server):
     for line in (
         "  Adresse:   https://www.facebook.com/1",
         "  KI-Label: Meta said no.",
+        "  Titelbild: The file could not be fetched from the storage.",
         "  Erster Kommentar: Meta did not answer in time.",
         "  Text des Kommentars: Read more",
     ):
@@ -134,6 +136,7 @@ async def test_a_post_that_is_out_in_part_tells_what_to_add(tmp_path, server):
     for line in (
         "  Address: https://www.facebook.com/1",
         "  AI label: Meta said no.",
+        "  Cover: The file could not be fetched from the storage.",
         "  First comment: Meta did not answer in time.",
         "  Text of the comment: Read more",
     ):

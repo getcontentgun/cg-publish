@@ -7,7 +7,7 @@ import pytest
 from app import store as store_module
 from app.crypto import SealError, Vault
 from app.store import MIGRATIONS, Channel, Medium, Store, Target
-from tests.conftest import HOUR, KEPT, NOW, TOKEN_KEY, connection_of, post_of
+from tests.conftest import COVER, HOUR, KEPT, NOW, TOKEN_KEY, VIDEO, connection_of, post_of
 from tests.fake_graph import INSTAGRAM_ID, PAGE_ID, TOKEN
 
 
@@ -159,6 +159,40 @@ def test_a_post_of_the_first_version_has_none_of_the_newer_fields(path, monkeypa
     store.close()
 
 
+def test_a_post_of_the_second_version_keeps_its_images_and_has_no_cover(path, monkeypatch):
+    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:2])
+    Store(path, Vault(TOKEN_KEY)).close()
+    monkeypatch.undo()
+    database = sqlite3.connect(path)
+    with database:
+        database.execute(
+            """INSERT INTO posts (id, tenant, text, publish_at, created_at, updated_at)
+            VALUES ('po_1', 'acme', 'Text', 1, 2, 3)"""
+        )
+        database.executemany(
+            """INSERT INTO post_media (post_id, position, source_url, url, expires_at, alt_text)
+            VALUES ('po_1', ?, ?, ?, 4, ?)""",
+            [(1, "one", KEPT, "A red card"), (2, "two", KEPT, "")],
+        )
+        database.execute(
+            """INSERT INTO targets (post_id, channel, status, label_status)
+            VALUES ('po_1', 'facebook', 'published', 'published')"""
+        )
+    database.close()
+    store = Store(path, Vault(TOKEN_KEY))
+    post = post_of(
+        text="Text",
+        publish_at=1,
+        created_at=2,
+        updated_at=3,
+        media=(Medium("one", KEPT, 4, "A red card"), Medium("two", KEPT, 4)),
+        targets=(Target("facebook", "published", label_status="published"),),
+    )
+    assert store.post("acme", "po_1") == post
+    assert (post.video, post.cover) == (None, None)
+    store.close()
+
+
 def test_the_database_of_a_newer_service_stops_the_start(store, path):
     database = sqlite3.connect(path)
     database.execute(f"PRAGMA user_version = {len(MIGRATIONS) + 1}")
@@ -202,12 +236,38 @@ def test_a_post_comes_back_with_all_its_fields(store):
     assert store.replace_post(post, plain) is False
 
 
-def test_a_target_is_told_about_once_nothing_more_can_happen_to_it(store):
+def test_a_video_comes_back_with_its_length_its_size_and_its_cover(store):
+    post = post_of(media=(VIDEO,), cover=COVER, first_comment="Read more")
+    store.add_post(post, NOW)
+    stored = store.post("acme", "po_1")
+    assert stored == post
+    assert (stored.video, stored.files) == (VIDEO, (VIDEO, COVER))
+    (facebook, instagram) = store.claim_due(NOW)
+    assert (facebook.parts, instagram.parts) == (("cover", "comment"), ("comment",))
+    plain = replace(store.post("acme", "po_1"), cover=None)
+    assert store.replace_post(store.post("acme", "po_1"), plain) is True
+    assert store.post("acme", "po_1").files == (VIDEO,)
+
+
+def test_a_video_needs_no_label_after_it_is_out(store):
+    for number, media in ((1, (VIDEO,)), (2, post_of().media)):
+        store.add_post(post_of(f"po_{number}", media=media, ai_generated=True, text="x"), NOW)
+    assert {(claim.post.id, claim.channel): claim.parts for claim in store.claim_due(NOW)} == {
+        ("po_1", "facebook"): (),
+        ("po_1", "instagram"): (),
+        ("po_2", "facebook"): ("label",),
+        ("po_2", "instagram"): (),
+    }
+
+
+@pytest.mark.parametrize("part", ["label", "cover"])
+def test_a_target_is_told_about_once_nothing_more_can_happen_to_it(store, part):
     store.add_post(post_of(channels=["facebook"]), NOW)
     (claim,) = store.claim_due(NOW)
-    store.update_target(
-        claim, NOW, status="published", label_status="failed", comment_status="publishing"
-    )
+    store.update_target(claim, NOW, status="published", **{f"{part}_status": "publishing"})
+    assert pairs(store.incomplete()) == [("po_1", "facebook")]
+    failed = {f"{part}_status": "failed", "comment_status": "publishing"}
+    store.update_target(claim, NOW, **failed)
     assert pairs(store.incomplete()) == [("po_1", "facebook")]
     assert store.untold() == []
     store.update_target(claim, NOW, comment_status="published")

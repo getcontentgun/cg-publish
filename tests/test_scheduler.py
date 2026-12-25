@@ -10,9 +10,11 @@ from app.notify import Notifier
 from app.request_id import request_id_var
 from app.scheduler import MAYBE_OUT, MAYBE_THERE
 from tests.conftest import (
+    COVER,
     HOUR,
     KEPT,
     NOW,
+    VIDEO,
     bearer,
     connect,
     post_of,
@@ -22,7 +24,7 @@ from tests.conftest import (
     stored,
     write_tenants_file,
 )
-from tests.fake_graph import INSTAGRAM_ID, PAGE_TOKEN, TOKEN, failure
+from tests.fake_graph import INSTAGRAM_ID, PAGE_ID, PAGE_TOKEN, TOKEN, failure
 
 pytestmark = pytest.mark.usefixtures("no_delays", "fake_assets")
 
@@ -42,6 +44,10 @@ def states(post):
 def parts(post, channel):
     target = post.target(channel)
     return {"label": target.label_status, "comment": target.comment_status}
+
+
+def reel_of(post_id="po_1", *, channels=("facebook",), **changes):
+    return post_of(post_id, channels=channels, media=(VIDEO,), **changes)
 
 
 def lines(caplog, start):
@@ -202,6 +208,113 @@ async def test_the_request_that_publishes_is_never_repeated(
     assert target.error.endswith(MAYBE_OUT) is (status == "unknown")
 
 
+async def test_a_reel_is_out_once_facebook_has_processed_it(ready, clock, fake, caplog):
+    caplog.set_level(logging.INFO)
+    fake.processed = ["processing", "processing", "published"]
+    store_post(ready, reel_of(channels=["instagram", "facebook"], cover=COVER, ai_generated=True))
+    async with running(ready, clock) as client:
+        await settled(client)
+    post = read_post(ready)
+    assert states(post) == {"instagram": "published", "facebook": "published"}
+    target = post.target("facebook")
+    assert target.published_id == f"{PAGE_ID}_post-of-{target.container_id}"
+    assert (target.cover_status, target.label_status) == ("published", None)
+    assert (post.target("instagram").cover_status, fake.kinds.count("finish")) == (None, 1)
+    assert lines(caplog, "State of a video at Facebook")[-2:] == [
+        "State of a video at Facebook: uploading complete, processing in_progress, publishing "
+        "not_started",
+        "State of a video at Facebook: uploading complete, processing completed, publishing "
+        "complete published",
+    ]
+    assert len(lines(caplog, "Published tenant=")) == 2
+
+
+async def test_a_video_that_facebook_cannot_process_is_not_published(ready, clock, fake, mails):
+    fake.processed = ["processing", "broken The video has no sound"]
+    store_post(ready, reel_of(cover=COVER, first_comment="Read more"))
+    async with running(ready, clock) as client:
+        await settled(client)
+    target = read_post(ready).target("facebook")
+    expected = "Facebook could not process the video: The video has no sound."
+    assert (target.status, target.error) == ("failed", expected)
+    assert (target.cover_status, target.comment_status) == (None, None)
+    assert mails.told == [("po_1", "facebook", "failed", "team@acme.example")]
+
+
+@pytest.mark.parametrize("processed", [["published"], ["processing"]])
+async def test_a_lost_answer_about_a_reel_is_asked_for(ready, clock, fake, processed):
+    fake.fetched = ["uploaded", *processed]
+    fake.answer("finish", LOST)
+    store_post(ready, reel_of())
+    for _ in range(2):
+        async with running(ready, clock) as client:
+            await settled(client)
+    target = read_post(ready).target("facebook")
+    assert fake.kinds.count("finish") == 1
+    if processed == ["published"]:
+        assert (target.status, target.error) == ("published", None)
+    else:
+        message = "Facebook was still processing the video after 0 minutes."
+        assert (target.status, target.error) == ("unknown", f"{message} {MAYBE_OUT}")
+
+
+async def test_a_stop_does_not_wait_for_facebook_to_process_a_video(ready, clock, fake):
+    store_post(ready, reel_of(cover=COVER))
+    arrived, go_on = fake.hold("post_id")
+    async with running(ready, clock):
+        await arrived.wait()
+    target = read_post(ready).target("facebook")
+    assert (target.status, target.committed_at) == ("publishing", NOW)
+    assert (target.container_id, target.cover_status) == ("video-1", None)
+
+    go_on.set()
+    async with running(ready, clock) as client:
+        await settled(client)
+    target = read_post(ready).target("facebook")
+    assert (target.status, target.cover_status) == ("published", "published")
+    assert (fake.kinds.count("finish"), fake.kinds.count("upload")) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("states_of_video", "status"),
+    [
+        (["published"], "published"),
+        (["processing", "published"], "published"),
+        (["broken Too short"], "failed"),
+        (["processing"], "unknown"),
+        (["uploaded"], "unknown"),
+    ],
+)
+async def test_after_a_crash_facebook_is_asked_for_a_reel(
+    ready, clock, fake, states_of_video, status
+):
+    fake.videos["video-9"] = states_of_video
+    sent = {"status": "publishing", "committed_at": NOW - 60, "container_id": "video-9"}
+    store_post(ready, reel_of(publish_at=NOW - 60), facebook=sent)
+    async with running(ready, clock) as client:
+        await settled(client)
+    assert states(read_post(ready)) == {"facebook": status}
+    assert not {"start", "upload", "finish"} & set(fake.kinds)
+
+
+async def test_images_do_not_wait_for_videos(ready, clock, fake):
+    for number in range(scheduler_module.VIDEO_CONCURRENCY + 2):
+        store_post(ready, reel_of(f"po_video_{number}", text=f"Video {number}"))
+    store_post(ready, post_of("po_image", publish_at=NOW + 1, channels=["facebook"]))
+    arrived, go_on = fake.hold("upload")
+    async with running(ready, clock) as client:
+        await arrived.wait()
+        clock.now += 1
+        client.app.state.scheduler.tick()
+        async with asyncio.timeout(5):
+            while states(read_post(ready, "po_image")) != {"facebook": "published"}:
+                await asyncio.sleep(0)
+        assert fake.kinds.count("upload") == scheduler_module.VIDEO_CONCURRENCY
+        go_on.set()
+        await settled(client)
+    assert fake.kinds.count("finish") == scheduler_module.VIDEO_CONCURRENCY + 2
+
+
 async def test_a_lost_answer_counts_as_published_when_the_container_says_so(ready, clock, fake):
     fake.answer("media_publish", LOST)
     fake.statuses["container-1"] = ["FINISHED", "FINISHED", "PUBLISHED"]
@@ -214,13 +327,17 @@ async def test_a_lost_answer_counts_as_published_when_the_container_says_so(read
 
 
 @pytest.mark.parametrize(
-    ("channel", "kind", "container"),
-    [("instagram", "media_publish", "container-1"), ("facebook", "photos", None)],
+    ("make", "channel", "kind", "container"),
+    [
+        (post_of, "instagram", "media_publish", "container-1"),
+        (post_of, "facebook", "photos", None),
+        (reel_of, "facebook", "finish", "video-1"),
+    ],
 )
 async def test_the_marker_is_stored_before_the_request_goes_out(
-    ready, clock, fake, channel, kind, container
+    ready, clock, fake, make, channel, kind, container
 ):
-    store_post(ready, post_of(channels=[channel]))
+    store_post(ready, make(channels=[channel]))
     arrived, go_on = fake.hold(kind)
     async with running(ready, clock) as client:
         await arrived.wait()
@@ -350,6 +467,40 @@ async def test_a_label_that_is_refused_does_not_stop_the_comment(ready, clock, f
     assert parts(post, "facebook") == {"label": "failed", "comment": "published"}
     message = "Meta rejected the request (HTTP 400, code 100): This content cannot be edited."
     assert post.target("facebook").label_error == message
+
+
+async def test_a_cover_that_is_refused_does_not_stop_the_comment(ready, clock, fake, mails, caplog):
+    fake.answer("thumbnails", failure(400, 100, "The picture is too small"))
+    store_post(ready, reel_of(cover=COVER, first_comment="Read more"))
+    async with running(ready, clock) as client:
+        await settled(client)
+        client.app.state.scheduler.tick()
+        await settled(client)
+    target = read_post(ready).target("facebook")
+    message = "Meta rejected the request (HTTP 400, code 100): The picture is too small."
+    assert (target.status, target.error) == ("published", None)
+    assert (target.cover_status, target.cover_error) == ("failed", message)
+    assert target.comment_status == "published"
+    start = "Not added tenant=acme channel=facebook post=po_1 part=cover status=failed: "
+    assert lines(caplog, "Not added") == [f"{start}{message}"]
+    assert mails.told == [("po_1", "facebook", "published", "team@acme.example")]
+
+
+async def test_a_stop_before_the_cover_leaves_it_to_the_next_start(ready, clock, fake):
+    store_post(ready, reel_of(cover=COVER))
+    arrived, go_on = fake.hold("thumbnails")
+    async with running(ready, clock):
+        await arrived.wait()
+    target = read_post(ready).target("facebook")
+    assert (target.status, target.cover_status) == ("published", "publishing")
+
+    go_on.set()
+    async with running(ready, clock) as client:
+        await settled(client)
+    target = read_post(ready).target("facebook")
+    assert (target.cover_status, fake.kinds.count("finish")) == ("published", 1)
+    paths = [call.path for call in fake.calls if call.kind == "thumbnails"]
+    assert paths == ["video-1/thumbnails"] * 2
 
 
 async def test_the_marker_is_stored_before_the_comment_goes_out(ready, clock, fake):
@@ -629,6 +780,9 @@ async def test_the_log_holds_no_secret_no_text_and_no_url(ready, clock, fake, ca
     fake.answer("comments", LOST)
     store_post(ready, post_of(slides=2, first_comment="Read more"))
     store_post(ready, replace(post_of("po_2"), text="Another text", first_comment="Read more"))
+    fake.answer("upload", LOST)
+    fake.answer("file", httpx.Response(404))
+    store_post(ready, reel_of("po_3", text="A film", cover=COVER))
     async with running(ready, clock) as client:
         await settled(client)
         await client.get("/v1/posts", headers=ACME)
@@ -642,7 +796,8 @@ async def test_the_log_holds_no_secret_no_text_and_no_url(ready, clock, fake, ca
     secrets = (TOKEN, PAGE_TOKEN, ready.token_key, ready.assets_keep_key, feed_token)
     assert not any(secret in logged for secret in secrets)
     assert "Not added tenant=acme" in logged
-    texts = ("https://", "First line", "And the rest", "Read more")
+    assert "post=po_3 part=cover" in logged and "State of a video at Facebook" in logged
+    texts = ("https://", "First line", "And the rest", "Read more", "A film")
     assert not any(part in logged for part in texts)
 
 

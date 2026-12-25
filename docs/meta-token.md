@@ -16,18 +16,19 @@ In the order of Meta's list:
 | `instagram_basic` | publishing |
 | `instagram_content_publish` | publishing |
 | `instagram_manage_comments` | the first comment |
-| `instagram_manage_insights` | views and reach of posts, not used yet |
-| `pages_manage_engagement` | the first comment |
+| `instagram_manage_insights` | the numbers of posts |
+| `pages_manage_engagement` | the first comment, the cover of a video |
 | `pages_manage_posts` | publishing |
 | `pages_read_engagement` | publishing |
-| `pages_read_user_content` | the first comment |
+| `pages_read_user_content` | the first comment, the cover of a video |
 | `pages_show_list` | publishing |
-| `publish_video` | videos, not used yet |
-| `read_insights` | views and reach of posts, not used yet |
+| `publish_video` | not used |
+| `read_insights` | the numbers of posts |
 
-The permissions are fixed once the token is made. So take along those that are not used yet, unless
-you are sure that you never need them. Whether videos need `publish_video` is open: one guide of
-Meta asks for it, the reference describes it for live video only.
+The permissions are fixed once the token is made, so one that is missing takes a new token. By
+Meta's guide to reels, a video needs no other permissions than an image. `publish_video` is described
+for live video only, but another guide of Meta asks for it, so it is in the list to be on the safe
+side.
 
 ## 1. Create an app
 
@@ -89,15 +90,17 @@ another service uses one of them: Meta's docs do not say which tokens the button
 
 ## 4. Check the token
 
-This sends posts of every kind to Meta, without making any of them visible. It starts with the
-permissions of the token and with what its user may do on the page:
+This sends an image and a carousel to Meta with every field, without making any of them visible. It
+starts with the permissions of the token, with what its user may do on the page and with the numbers
+of the latest posts:
 
 ```
 .venv/bin/python scripts/try_meta.py 1234567890 https://example.com/1.png https://example.com/2.png
 ```
 
 The number is the id of the Facebook page, which the settings of the business portfolio show under
-**Accounts > Pages** (Konten > Seiten). The images can be any two cards that Meta can reach.
+**Accounts > Pages** (Konten > Seiten). The images can be any two cards that Meta can reach, and
+`--video` with the address of an MP4 tries a reel as well.
 
 With more than one app, this tells which one a token belongs to:
 

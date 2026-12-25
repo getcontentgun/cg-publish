@@ -5,8 +5,10 @@ from fastapi import APIRouter, Query, Request
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
 from pydantic_core import PydanticCustomError
 
+from app.accounts import Accounts
 from app.auth import CurrentTenant
 from app.errors import ApiError
+from app.insights import numbers_of
 from app.posts import (
     MAX_ALT_TEXT_CHARS,
     MAX_COLLABORATORS,
@@ -66,6 +68,7 @@ class Draft(BaseModel):
     text: Text
     channels: Channels
     media: Media
+    cover: str = ""
     alt_texts: list[AltText] = []
     ai_generated: bool = False
     collaborators: Collaborators = []
@@ -81,6 +84,7 @@ class Change(BaseModel):
     text: Text = None
     channels: Channels = None
     media: Media = None
+    cover: str = None
     alt_texts: list[AltText] = None
     ai_generated: bool = None
     collaborators: Collaborators = None
@@ -99,6 +103,7 @@ def _public(post: Post) -> dict[str, Any]:
         "text": post.text,
         "publish_at": timestamp(post.publish_at),
         "media": [medium.url for medium in post.media],
+        "cover": "" if post.cover is None else post.cover.url,
         "alt_texts": [medium.alt_text for medium in post.media],
         "ai_generated": post.ai_generated,
         "collaborators": post.collaborators,
@@ -113,6 +118,7 @@ def _public(post: Post) -> dict[str, Any]:
                 "permalink": target.permalink,
                 "error": target.error,
                 "ai_label": _part(target.label_status, target.label_error),
+                "cover": _part(target.cover_status, target.cover_error),
                 "comment": _part(target.comment_status, target.comment_error),
             }
             for target in post.targets
@@ -155,6 +161,15 @@ async def list_posts(
 async def get_post(request: Request, post_id: str, tenant: CurrentTenant) -> dict:
     posts: Posts = request.app.state.posts
     return {"ok": True, "post": _public(posts.get(tenant.name, post_id))}
+
+
+@router.get("/v1/posts/{post_id}/insights")
+async def get_insights(request: Request, post_id: str, tenant: CurrentTenant) -> dict:
+    posts: Posts = request.app.state.posts
+    accounts: Accounts = request.app.state.accounts
+    post = posts.get(tenant.name, post_id)
+    targets = await numbers_of(post, accounts)
+    return {"ok": True, "insights": {"id": post.id, "targets": targets}}
 
 
 @router.patch("/v1/posts/{post_id}")

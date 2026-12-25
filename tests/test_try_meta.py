@@ -3,17 +3,20 @@ import re
 import httpx
 import pytest
 
+from app import meta
 from scripts import try_meta
 from tests.fake_graph import PAGE_ID, PAGE_TOKEN, TOKEN, failure
 
 IMAGES = [f"https://files.example/o/acme/{number}/card.png" for number in (1, 2)]
+FILMS = [f"https://files.example/films/{number}.mp4" for number in (1, 2)]
 ALL_FIELDS = ("--place", "42", "--collaborator", "partner", "--collaborator", "guest")
+REEL = ("--video", FILMS[0], "--cover", IMAGES[0])
 
 pytestmark = pytest.mark.usefixtures("no_delays")
 
 
-async def run(*options):
-    return await try_meta.main(try_meta.parse([PAGE_ID, *IMAGES, *options]), TOKEN)
+async def run(*options, images=IMAGES):
+    return await try_meta.main(try_meta.parse([PAGE_ID, *images, *options]), TOKEN)
 
 
 def states(output):
@@ -52,7 +55,8 @@ async def test_nothing_becomes_visible_by_default(fake, capsys):
 async def test_every_field_is_tried_on_its_own_before_all_together(fake, capsys, options):
     assert await run(*options) == 0
     instagram = ["alt text", "place", "AI label", "collaborators", "11 slides", "image", "carousel"]
-    facebook = ["alt text", "place", "image", "carousel"]
+    instagram, facebook = ["numbers", *instagram], ["numbers", "alt text", "place"]
+    facebook += ["image", "carousel"]
     skipped = () if options else ("place", "collaborators")
     assert names(capsys.readouterr().out) == [
         *(f"Instagram, {name}" for name in instagram if name not in skipped),
@@ -83,8 +87,11 @@ async def test_publish_puts_an_image_and_a_carousel_on_both_channels(fake, capsy
     # Only the hidden photo with the alt text is deleted.
     (deleted,) = paths(fake, "delete")
     assert deleted not in output
-    assert output.count("https://www.instagram.com/p/") == 2
-    assert output.count("https://www.facebook.com/") == 2
+    published = [line for line in output.splitlines() if "published as " in line]
+    assert ["https://www.instagram.com/p/" in line for line in published] == [True] * 2 + [
+        False
+    ] * 2
+    assert ["https://www.facebook.com/" in line for line in published] == [False] * 2 + [True] * 2
 
 
 async def test_facebook_gets_the_token_of_the_page_and_instagram_the_given_one(fake):
@@ -123,14 +130,14 @@ async def test_a_refused_label_hides_neither_the_comment_nor_the_post(fake, caps
     fake.answer("edit", refused)
     assert await run() == 1
     output = capsys.readouterr().out
-    assert states(output) == ["ok"] * 7 + ["FAILED"]
+    assert states(output) == ["ok"] * 9 + ["FAILED"]
     assert "made unpublished and deleted again\n" in output
     assert reason in output and "comment: added" in output
 
     fake.answer("edit", refused)
     assert await run("--publish") == 1
     output = capsys.readouterr().out
-    assert states(output) == ["ok"] * 6 + ["FAILED", "ok"]
+    assert states(output) == ["ok"] * 8 + ["FAILED", "ok"]
     assert output.count("published as ") == 4 and reason in output
 
 
@@ -161,7 +168,113 @@ async def test_an_unclear_outcome_is_not_tried_again(fake, capsys):
 async def test_a_refused_flow_does_not_stop_the_others(fake, capsys):
     fake.answer("media", failure(400, 9004, "The image format is not supported"))
     assert await run() == 1
-    assert states(capsys.readouterr().out) == ["FAILED"] + ["ok"] * 7
+    assert states(capsys.readouterr().out) == ["ok", "FAILED"] + ["ok"] * 8
+
+
+async def test_with_the_page_alone_it_only_reads(fake, capsys):
+    assert await run(images=[]) == 0
+    assert {call.request.method for call in fake.calls} == {"GET"}
+    output = capsys.readouterr().out
+    assert names(output) == ["Instagram, numbers", "Facebook, numbers"]
+    numbers = "views 1520, reach 1103, likes 48, comments 5, shares 9, saves 12"
+    assert output.count(numbers) == 3
+    kinds = [("CAROUSEL_ALBUM", "media-a"), ("IMAGE", "media-b"), ("VIDEO", "media-d")]
+    assert all(f"{kind}: {numbers}" in output for kind, _ in kinds)
+    post, reel = f"{PAGE_ID}_a", f"{PAGE_ID}_post-of-video-a"
+    asked = [path.removesuffix("/insights") for path in paths(fake, "insights")]
+    assert asked == [*(media for _, media in kinds), post, reel]
+    numbers = "views 310, reach 280, likes 14, comments 0, shares 1, saves -"
+    assert f"post {post}: {numbers}" in output and f"reel video-a: {numbers}" in output
+    assert f"reel video-a: out as {reel}, https://www.facebook.com/{reel}" in output
+
+
+async def test_an_account_without_posts_has_no_numbers(fake, capsys):
+    fake.out = dict.fromkeys(fake.out, [])
+    assert await run(images=[]) == 0
+    assert capsys.readouterr().out.count("s): no post yet\n") == 2
+
+
+async def test_a_reel_that_does_not_say_that_it_is_out_ends_the_wait(fake, capsys, monkeypatch):
+    monkeypatch.setattr(try_meta, "OUT_S", 0.05)
+    monkeypatch.setattr(meta, "VIDEO_POLL_DELAYS_S", (60.0,))
+    fake.videos["video-a"] = ["processing"]
+    assert await run(images=[]) == 1
+    assert "FAILED  Facebook, numbers" in (output := capsys.readouterr().out)
+    assert "No end after 0.05 seconds." in output
+
+
+async def test_a_reel_stays_hidden_and_is_deleted_again(fake, capsys):
+    assert await run(*REEL, *ALL_FIELDS, images=[]) == 0
+    output = capsys.readouterr().out
+    assert names(output) == [
+        "Instagram, numbers",
+        "Instagram, reel 1",
+        "Facebook, numbers",
+        "Facebook, reel 1",
+    ]
+    assert "media_publish" not in fake.kinds
+    (container,) = fake.bodies("media")
+    assert (container["video_url"], container["cover_url"]) == (FILMS[0], IMAGES[0])
+    assert {"caption", "location_id", "is_ai_generated", "collaborators"} <= container.keys()
+    (finish,) = fake.bodies("finish")
+    assert finish["video_state"] == "DRAFT"
+    assert {"description", "place", "is_ai_generated"} <= finish.keys()
+    (deleted,) = paths(fake, "delete")
+    assert deleted == finish["video_id"]
+    for line in ("draft: made", "processing: done", "cover: added", f"deletion of {deleted}: done"):
+        assert f" {line}\n" in output
+    # Before and after the draft.
+    assert paths(fake, "thumbnails") == [f"{deleted}/thumbnails"] * 2
+    assert fake.kinds.index("thumbnails") < fake.kinds.index("finish")
+    assert TOKEN not in output and PAGE_TOKEN not in output
+
+
+async def test_publish_puts_every_reel_on_both_channels(fake, capsys):
+    fake.processed = ["processing", "published"]
+    assert await run(*REEL, "--video", FILMS[1], "--publish", images=[]) == 0
+    output = capsys.readouterr().out
+    assert names(output)[1:] == [
+        "Instagram, reel 1",
+        "Instagram, reel 2",
+        "Facebook, numbers",
+        "Facebook, reel 1",
+        "Facebook, reel 2",
+    ]
+    assert [body["video_state"] for body in fake.bodies("finish")] == ["PUBLISHED"] * 2
+    assert (output.count("published as "), output.count("cover: added")) == (4, 2)
+    assert (len(fake.bodies("comments")), fake.bodies("edit")) == (4, [])
+    assert "delete" not in fake.kinds
+
+
+async def test_what_a_draft_cannot_take_does_not_count(fake, capsys):
+    refused = failure(400, 100, "Unsupported post request")
+    fake.answer("thumbnails", refused)
+    fake.answer("comments", refused)
+    assert await run(*REEL, images=[]) == 0
+    output = capsys.readouterr().out
+    reason = "Meta rejected the request (HTTP 400, code 100): Unsupported post request."
+    assert f"cover before the draft (does not count): {reason}" in output
+    assert f"comment (does not count): {reason}" in output
+    assert "cover: added" in output
+
+
+async def test_a_draft_that_facebook_cannot_process_is_deleted_all_the_same(fake, capsys):
+    fake.processed = ["broken The aspect ratio is not supported"]
+    assert await run(*REEL, images=[]) == 1
+    output = capsys.readouterr().out
+    assert states(output) == ["ok", "ok", "ok", "FAILED"]
+    reason = "Facebook could not process the video: The aspect ratio is not supported."
+    assert f"processing: {reason}" in output
+    assert len(paths(fake, "delete")) == 1
+
+
+async def test_a_cover_that_instagram_refuses_is_told_apart_from_the_video(fake, capsys):
+    fake.answer("media", failure(400, 9004, "The image format is not supported"))
+    assert await run(*REEL, images=[]) == 1
+    output = capsys.readouterr().out
+    assert states(output) == ["ok", "FAILED", "ok", "ok"]
+    assert "without the cover: the container is finished" in output
+    assert ["cover_url" in body for body in fake.bodies("media")] == [True, False]
 
 
 @pytest.mark.parametrize(
@@ -170,9 +283,19 @@ async def test_a_refused_flow_does_not_stop_the_others(fake, capsys):
         ["acme", *IMAGES],
         [PAGE_ID, IMAGES[0]],
         [PAGE_ID, "http://127.0.0.1/a.png", "b.png"],
+        [PAGE_ID, "--video", "http://127.0.0.1/a.mp4"],
+        [PAGE_ID, "--video", FILMS[0], "--cover", "a.png"],
+        [PAGE_ID, *IMAGES, "--cover", IMAGES[0]],
+        [PAGE_ID, "--publish"],
         [PAGE_ID, *IMAGES, "--place", "Berlin"],
     ],
 )
 def test_wrong_arguments_are_refused(argv, capsys):
     with pytest.raises(SystemExit):
         try_meta.parse(argv)
+
+
+def test_the_options_can_stand_anywhere():
+    arguments = try_meta.parse(["--video", FILMS[0], PAGE_ID, *IMAGES, "--video", FILMS[1]])
+    assert (arguments.page_id, arguments.image_urls) == (PAGE_ID, IMAGES)
+    assert arguments.videos == FILMS
