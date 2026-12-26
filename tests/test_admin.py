@@ -6,9 +6,20 @@ import pytest
 
 from app import admin
 from app.crypto import Vault
-from app.store import Store
-from tests.conftest import NOW, TOKEN_KEY, connection_of, post_of, settings_for
+from app.store import LINK_S, Store
+from tests.conftest import (
+    APPS,
+    NOW,
+    TOKEN_KEY,
+    agree,
+    connection_of,
+    post_of,
+    settings_for,
+)
 from tests.fake_graph import INSTAGRAM_ID, PAGE_ID, TOKEN, failure
+from tests.fake_linkedin import MEMBER_ID
+from tests.fake_tiktok import OPEN_ID, refusal
+from tests.fake_youtube import CHANNEL_ID
 
 pytestmark = pytest.mark.usefixtures("no_delays")
 
@@ -149,6 +160,111 @@ def test_disconnect_deletes_the_token_and_warns_about_scheduled_posts(run, store
     assert "2 scheduled posts of acme will fail" in out
     assert store.connection("acme") is None
     assert run("disconnect", "acme") == (1, "", "admin: Tenant 'acme' is not connected.\n")
+
+
+@pytest.fixture
+def run_with_apps(run, config, monkeypatch):
+    for name, value in APPS.items():
+        monkeypatch.setattr(config, name, value)
+    return run
+
+
+def test_link_prints_what_the_owner_of_an_account_opens(run_with_apps, store):
+    code, out, err = run_with_apps("link", "acme", "linkedin", "--notify", "team@acme.example")
+    assert (code, err) == (0, "")
+    told, address = out.splitlines()
+    assert told.startswith(
+        "Whoever opens this link and agrees at LinkedIn connects their account to acme. It works "
+        "once and until 20"
+    )
+    start, state = address.rsplit("/", 1)
+    assert (start, len(state)) == ("https://api.example/connect/linkedin", 32)
+    link = store.link(state)
+    assert (link.tenant, link.channel, link.notify) == ("acme", "linkedin", "team@acme.example")
+    assert link.expires_at > NOW - 365 * 24 * 3600 + LINK_S
+    _, out, _ = run_with_apps("link", "quiet", "linkedin", "--notify", "a@b.example")
+    assert "publishing is off for quiet" in out
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (("nobody", "tiktok", "--notify", "a@b.example"), "Known are acme, quiet"),
+        (("acme", "tiktok", "--notify", "nobody"), "must be a mail address"),
+        (
+            ("acme", "tiktok", "--notify", "a@b.example"),
+            "This service has no app at TikTok. Its id",
+        ),
+    ],
+)
+def test_link_says_why_there_is_none(run, argv, message):
+    code, out, err = run("link", *argv)
+    assert (code, out, message in err) == (1, "", True)
+
+
+def test_list_shows_every_account_and_how_long_it_lasts(run_with_apps, config, store):
+    store.connect(connection_of("acme"), TOKEN)
+    for channel in ("linkedin", "youtube", "tiktok"):
+        agree(config, channel)
+    accounts = f"Instagram acme ({INSTAGRAM_ID}), Facebook Acme GmbH ({PAGE_ID})"
+    since = "notifies team@acme.example; connected 2026-12-24"
+    assert run_with_apps("list")[1].splitlines()[0] == (
+        f"acme: {accounts}; notifies team@acme.example; connected 2025-12-23; "
+        f"TikTok acme ({OPEN_ID}); {since}; "
+        f"YouTube Acme Films ({CHANNEL_ID}); {since}; "
+        f"LinkedIn Ada Acme ({MEMBER_ID}); {since}; lasts until 2027-02-22; publishing is on"
+    )
+
+
+def test_disconnect_ends_one_account_and_its_consent(run_with_apps, config, store, platforms):
+    store.connect(connection_of("acme"), TOKEN)
+    agree(config, "tiktok")
+    agree(config, "youtube")
+    store.add_post(post_of("po_1", channels=["tiktok"]), NOW)
+    store.add_post(post_of("po_2", channels=["youtube"]), NOW)
+    code, out, _ = run_with_apps("disconnect", "acme", "tiktok")
+    assert (code, out) == (
+        0,
+        "Disconnected TikTok of acme and deleted its tokens.\n"
+        "Note: 1 scheduled post of acme will fail without a connection.\n",
+    )
+    assert [grant.channel for grant in store.grants("acme")] == ["youtube"]
+    assert store.connection("acme") is not None
+    assert platforms.tiktok.kinds == ["revoke"]
+    assert run_with_apps("disconnect", "acme", "tiktok") == (
+        1,
+        "",
+        "admin: Tenant 'acme' is not connected to TikTok.\n",
+    )
+
+    code, out, _ = run_with_apps("disconnect", "acme")
+    assert (code, store.connected()) == (0, [])
+    assert "Disconnected YouTube of acme" in out
+    assert platforms.youtube.bodies("revoke") == [{"token": "refresh-token-of-the-test-suite"}]
+
+
+@pytest.mark.parametrize(
+    ("channel", "reason"),
+    [
+        ("tiktok", "TikTok rejected the request (code 40002): No."),
+        ("linkedin", "LinkedIn lets members do that in the settings of their account only."),
+    ],
+)
+def test_disconnect_says_when_the_consent_is_still_there(
+    run_with_apps, config, store, platforms, channel, reason
+):
+    agree(config, channel)
+    platforms.tiktok.answer("revoke", refusal(40002))
+    code, out, _ = run_with_apps("disconnect", "acme", channel)
+    assert (code, store.grants("acme")) == (0, [])
+    assert f"is still there, its owner can end it. {reason}" in out
+
+
+def test_disconnect_works_without_an_app(run, config, store, platforms):
+    agree(config, "tiktok")
+    code, out, _ = run("disconnect", "acme", "tiktok")
+    assert (code, store.grants("acme"), platforms.tiktok.calls) == (0, [], [])
+    assert "This service has no app at TikTok any more." in out
 
 
 def test_feed_url_prints_the_same_url_until_it_is_rotated(run):

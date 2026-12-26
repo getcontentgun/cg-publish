@@ -1,0 +1,129 @@
+# The app at Google for YouTube
+
+The service publishes on YouTube through a project that ContentGun makes in the Google Cloud, one
+for all tenants. The owner of each channel agrees in the browser that this app publishes for them.
+
+It works at once, also for public videos. Older guides say that the uploads of an unchecked project
+stay private; YouTube [ended that](https://developers.google.com/youtube/v3/revision_history) on
+November 2, 2026. Google checks the app later, when it is to lose a warning page and the limit of
+100 people: see [Google's check](#googles-check).
+
+This guide follows Google's docs of December 2026. Nobody has gone through it yet, so a label can be
+called something else in the console.
+
+## 1. Make the project
+
+1. Log in with an account that belongs to the company, and
+   [create a project](https://console.cloud.google.com/projectcreate) named `contentgun`.
+2. Enable two APIs in it: the
+   [YouTube Data API v3](https://console.cloud.google.com/apis/library/youtube.googleapis.com) and
+   the
+   [YouTube Analytics API](https://console.cloud.google.com/apis/library/youtubeanalytics.googleapis.com).
+
+## 2. Describe the app
+
+1. Open **Google Auth platform >
+   [Branding](https://console.developers.google.com/auth/branding)** and click **Get Started**.
+2. Enter `ContentGun` as the name of the app and an address for support, select **External** as the
+   audience, enter an address at which Google can reach the company, and create it.
+3. Back under **Branding**, add `contentgun.de` to the authorized domains, and enter the addresses
+   of the website, of its privacy policy and of its terms. Google requires all three. What the last
+   two have to say is [below](#googles-check).
+4. Under **[Audience](https://console.developers.google.com/auth/audience)**, click **Publish
+   app**, so that the status is **In production**. In **Testing**, every consent ends after seven
+   days, and only people who are entered there can agree.
+5. Under **Branding**, click **Verify Branding**. Google usually needs a few minutes for that. Then
+   click **Publish branding**, within seven days. Without it, people see the domain in place of the
+   name when they agree.
+
+## 3. Add the permissions
+
+Under **[Data Access](https://console.developers.google.com/auth/scopes)**, click **Add or remove
+scopes**, select these two or enter them by hand, and save:
+
+| Scope | For |
+|---|---|
+| `https://www.googleapis.com/auth/youtube.force-ssl` | uploading a video, its cover, the first comment and the numbers |
+| `https://www.googleapis.com/auth/yt-analytics.readonly` | not used yet. YouTube tells only there how often a video was shared, and with it the owners need not agree once more when the service reads that |
+
+They have to be the same as those the service asks for, or Google shows its warning page also after
+the check.
+
+## 4. Create the client
+
+1. Under **[Clients](https://console.developers.google.com/auth/clients)**, click **Create
+   client** and select **Web application**.
+2. Under **Authorized redirect URIs**, enter:
+
+   ```
+   https://api.contentgun.de/connect/youtube/
+   ```
+
+   It is `PUBLIC_API_URL` of the service with `/connect/youtube/` behind it, and has to match to the
+   letter.
+3. Create it and copy the client id and the secret into a password manager. Google shows the secret
+   only now.
+
+It can take from five minutes to a few hours until Google knows the address.
+
+## 5. Give the service its key
+
+In the settings of the service, in production in `publish.env`:
+
+```
+PUBLIC_API_URL=https://api.contentgun.de
+YOUTUBE_CLIENT_ID=
+YOUTUBE_CLIENT_SECRET=
+```
+
+Then [connect the channel](../README.md#tiktok-youtube-and-linkedin). Google first warns that it has
+not checked the app; the way on is under **Advanced**. After that, the owner selects the account or
+the channel and has to leave every permission ticked.
+
+With another client later, every channel has to be connected again: the consent belongs to the
+client that it was given to.
+
+## What to expect
+
+- The first video can be `unlisted` or `private`, so nobody has to see it.
+- A video gets its cover only on a channel whose owner has
+  [confirmed a phone number](https://www.youtube.com/verify). Without it the video goes out all the
+  same, and the mail says that its cover is missing.
+- Google counts for the whole project, so for all tenants together: 100 videos a day, and 10,000
+  units for everything else. A cover and a comment take 50 units each, a look at the state of a
+  video or at its numbers takes one. That is enough for about 70 videos a day with both. The day
+  begins at midnight in California. More has to be applied for.
+- The consent lasts as long as the service uses it at least every six months. Google also deletes a
+  client that nobody has used for six months, and writes 30 days before.
+- YouTube can cut off a project that has not been used for 90 days.
+
+## Google's check
+
+Both permissions are ones that Google calls sensitive. Until it has checked the app, everybody who
+connects a channel sees the warning page, and no more than 100 people can agree, counted over the
+whole life of the project. For the first customers that is enough. By Google's docs the check can
+take several months, so apply for it in time. That goes in the **Verification Center** of the Google
+Auth platform, once the branding is published. Google wants:
+
+- **A website** at `contentgun.de` that says what ContentGun does, without a login, and links its
+  privacy policy. The domain has to be confirmed in the
+  [Search Console](https://search.google.com/search-console), by an owner of the project.
+- **Terms** that say that whoever uses ContentGun with YouTube agrees to
+  [YouTube's terms](https://www.youtube.com/t/terms), with that link.
+- **A privacy policy** that says that ContentGun uses the YouTube API Services, links
+  [Google's privacy policy](http://www.google.com/policies/privacy), and says what ContentGun reads,
+  stores and passes on: the name and the id of the channel, the sealed tokens, and the videos, texts
+  and numbers of the posts. It has to name an address for questions, say how to have the data
+  deleted, and that access can be ended
+  [at Google](https://security.google.com/settings/security/permissions) at any time.
+- **A reason for each permission**, and why a smaller one is not enough. `youtube.upload` alone can
+  neither comment nor read numbers. `yt-analytics.readonly` has to be in use by then, so either
+  build the shares into the numbers or remove it, here and in `SCOPES` of `app/youtube.py`.
+- **A video on YouTube** that shows the whole way: the link, Google's page with every permission and
+  in English, the post, and the video on the channel.
+
+YouTube's [policies](https://developers.google.com/youtube/terms/developer-policies) also want two
+things that the service does not do by itself yet: it has to read anew what it stores about a
+channel, such as its name, at least every 30 days, and to delete it within 30 days after the owner
+has ended the consent at Google. Until then, `python -m app.admin disconnect <tenant> youtube`
+deletes it by hand, and ends the consent at Google as well.

@@ -5,6 +5,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
+from app import meta
 from app import scheduler as scheduler_module
 from app.notify import Notifier
 from app.request_id import request_id_var
@@ -629,8 +630,8 @@ async def test_a_fault_of_the_service_leaves_a_status_and_a_trace(
     async def broken(self, *arguments):
         raise ValueError("a bug")
 
-    monkeypatch.setattr(scheduler_module.meta.Instagram, "prepare", broken)
-    monkeypatch.setattr(scheduler_module.meta.Facebook, "publish", broken)
+    monkeypatch.setattr(meta.Instagram, "prepare", broken)
+    monkeypatch.setattr(meta.Facebook, "publish", broken)
     store_post(ready, post_of(first_comment="Read more"))
     async with running(ready, clock) as client:
         await settled(client)
@@ -647,7 +648,7 @@ async def test_a_fault_while_the_comment_is_added_leaves_a_status_too(
     async def broken(self, *arguments):
         raise ValueError("a bug")
 
-    monkeypatch.setattr(scheduler_module.meta.Instagram, "comment", broken)
+    monkeypatch.setattr(meta.Instagram, "comment", broken)
     store_post(ready, post_of(channels=["instagram"], first_comment="Read more"))
     async with running(ready, clock) as client:
         await settled(client)
@@ -753,7 +754,8 @@ async def test_a_mail_that_does_not_go_out_is_tried_again_after_a_pause(
                 break
     assert tried == [10, 30]
     warnings = lines(caplog, "No mail went out")
-    assert warnings == ["No mail went out about tenant=acme post=po_1: OSError"] * 2
+    expected = "No mail went out about tenant=acme channel=facebook post=po_1: OSError"
+    assert warnings == [expected] * 2
 
 
 async def test_what_was_not_told_before_a_stop_is_told_after_the_start(ready, clock, mails):

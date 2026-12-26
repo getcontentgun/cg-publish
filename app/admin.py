@@ -11,14 +11,21 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
+from app import channel as channels
 from app import meta
+from app.accounts import open_apps
+from app.channel import ChannelError
 from app.config import Settings, check, settings
-from app.store import Connection, Store, open_store
+from app.crypto import SealError
+from app.store import CHANNELS, META, NAMES, Connection, Grant, Store, open_store
 from app.tenants import Tenant, Tenants, open_tenants
 
 PAGE_ID = re.compile(r"[0-9]+")
 MAIL_ADDRESS = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 TOKEN = re.compile(r"[!-~]+")
+# What disconnect calls the connection that Instagram and Facebook share.
+OF_META = "meta"
+IN_THE_BROWSER = tuple(channel for channel in CHANNELS if channel not in META)
 
 
 def read_token() -> str:
@@ -47,11 +54,30 @@ def _known(tenants: Tenants, name: str) -> Tenant:
     return tenant
 
 
-def _accounts(connection: Connection) -> str:
+def _check_notify(address: str) -> None:
+    if not MAIL_ADDRESS.fullmatch(address):
+        raise RuntimeError("--notify must be a mail address.")
+
+
+def _accounts(connection: Connection | Grant) -> str:
     return ", ".join(
-        f"{channel.channel.capitalize()} {channel.name} ({channel.id})"
-        for channel in connection.channels
+        f"{NAMES[channel.channel]} {channel.name} ({channel.id})" for channel in connection.channels
     )
+
+
+def _day(seconds: int) -> str:
+    return str(datetime.fromtimestamp(seconds, UTC).date())
+
+
+def _described(connection: Connection | Grant) -> list[str]:
+    parts = [
+        _accounts(connection),
+        f"notifies {connection.notify}",
+        f"connected {_day(connection.connected_at)}",
+    ]
+    if isinstance(connection, Grant) and connection.until is not None:
+        parts.append(f"lasts until {_day(connection.until)}")
+    return parts
 
 
 def _posts(count: int) -> str:
@@ -72,8 +98,7 @@ def connect(
     tenant = _known(tenants, arguments.tenant)
     if not PAGE_ID.fullmatch(arguments.page_id):
         raise RuntimeError("The page id must be the number of the Facebook page.")
-    if not MAIL_ADDRESS.fullmatch(arguments.notify):
-        raise RuntimeError("--notify must be a mail address.")
+    _check_notify(arguments.notify)
     token = read_token()
     page = asyncio.run(_read_page(config, arguments.page_id, token))
     connection = Connection(
@@ -93,23 +118,35 @@ def connect(
         print("Note: the token sees no Instagram account of this page, so there is only Facebook.")
     if not tenant.publish:
         print(f"Note: publishing is off for {tenant.name} until the tenants file switches it on.")
-    waiting = store.scheduled_posts(tenant.name)
+    waiting = store.scheduled_posts(tenant.name, META)
     if waiting and (before is None or before.channels != connection.channels):
         print(f"Note: {_posts(waiting)} of {tenant.name} will go to these accounts.")
 
 
+def link(arguments: argparse.Namespace, config: Settings, tenants: Tenants, store: Store) -> None:
+    tenant, channel = _known(tenants, arguments.tenant), arguments.channel
+    _check_notify(arguments.notify)
+    if channel not in config.apps:
+        raise RuntimeError(
+            f"This service has no app at {NAMES[channel]}. Its id and its secret are missing in "
+            "the settings."
+        )
+    made = store.new_link(tenant.name, channel, arguments.notify, int(time.time()))
+    print(
+        f"Whoever opens this link and agrees at {NAMES[channel]} connects their account to "
+        f"{tenant.name}. It works once and until {_day(made.expires_at)}:"
+    )
+    print(config.connect_url(channel, made.state))
+    if not tenant.publish:
+        print(f"Note: publishing is off for {tenant.name} until the tenants file switches it on.")
+
+
 def show(arguments: argparse.Namespace, config: Settings, tenants: Tenants, store: Store) -> None:
-    connections = {connection.tenant: connection for connection in store.connections()}
-    for name in sorted({*connections, *tenants.enabled}):
-        connection, tenant = connections.get(name), tenants.find(name)
-        parts = []
-        if connection is None:
-            parts.append("not connected")
-        else:
-            connected = datetime.fromtimestamp(connection.connected_at, UTC).date()
-            parts.append(_accounts(connection))
-            parts.append(f"notifies {connection.notify}")
-            parts.append(f"connected {connected}")
+    for name in sorted({*store.connected(), *tenants.enabled}):
+        tenant = tenants.find(name)
+        parts = [
+            part for connection in store.connections(name) for part in _described(connection)
+        ] or ["not connected"]
         if tenant is None:
             parts.append("not in the tenants file")
         else:
@@ -120,12 +157,47 @@ def show(arguments: argparse.Namespace, config: Settings, tenants: Tenants, stor
 def disconnect(
     arguments: argparse.Namespace, config: Settings, tenants: Tenants, store: Store
 ) -> None:
-    waiting = store.scheduled_posts(arguments.tenant)
-    if not store.disconnect(arguments.tenant):
-        raise RuntimeError(f"Tenant {arguments.tenant!r} is not connected.")
-    print(f"Disconnected {arguments.tenant} and deleted its token.")
+    tenant, chosen = arguments.tenant, arguments.channel
+    ended = []
+    if chosen in (None, OF_META) and store.disconnect(tenant):
+        print(f"Disconnected {tenant} and deleted its token.")
+        ended.extend(META)
+    for grant in store.grants(tenant):
+        if chosen in (None, grant.channel):
+            _withdraw(grant, config, store)
+            ended.append(grant.channel)
+    if not ended:
+        to = "" if chosen is None else f" to {NAMES.get(chosen, 'Meta')}"
+        raise RuntimeError(f"Tenant {tenant!r} is not connected{to}.")
+    waiting = store.scheduled_posts(tenant, ended)
     if waiting:
-        print(f"Note: {_posts(waiting)} of {arguments.tenant} will fail without a connection.")
+        print(f"Note: {_posts(waiting)} of {tenant} will fail without a connection.")
+
+
+def _withdraw(grant: Grant, config: Settings, store: Store) -> None:
+    """Deletes an account that was connected in the browser, and ends the consent at its platform
+    as well, if that works out."""
+    name = NAMES[grant.channel]
+    try:
+        tokens, reason = store.tokens(grant.tenant, grant.channel), None
+    except SealError as error:
+        tokens, reason = None, str(error)
+    store.withdraw(grant.tenant, grant.channel)
+    print(f"Disconnected {name} of {grant.tenant} and deleted its tokens.")
+
+    async def revoke() -> None:
+        async with channels.new_client() as client:
+            await open_apps(config, client, time.time)[grant.channel].revoke(tokens)
+
+    if grant.channel not in config.apps:
+        reason = f"This service has no app at {name} any more."
+    if reason is None:
+        try:
+            asyncio.run(revoke())
+        except ChannelError as error:
+            reason = error.message
+    if reason is not None:
+        print(f"Note: the consent at {name} is still there, its owner can end it. {reason}")
 
 
 def feed_url(
@@ -157,11 +229,29 @@ def _parser() -> argparse.ArgumentParser:
     )
     command.set_defaults(run=connect)
 
+    command = commands.add_parser("link", help="print the link that connects an account")
+    command.description = (
+        "For the channels whose accounts are connected in the browser. Whoever has the link can "
+        "connect an account to the tenant, once. A new link replaces the one before it."
+    )
+    command.add_argument("tenant")
+    command.add_argument("channel", choices=IN_THE_BROWSER)
+    command.add_argument(
+        "--notify", required=True, metavar="<mail>", help="who is told when a post fails"
+    )
+    command.set_defaults(run=link)
+
     command = commands.add_parser("list", help="show the connected tenants")
     command.set_defaults(run=show)
 
-    command = commands.add_parser("disconnect", help="delete the connection and the token")
+    command = commands.add_parser("disconnect", help="delete connections and their tokens")
     command.add_argument("tenant")
+    command.add_argument(
+        "channel",
+        nargs="?",
+        choices=(OF_META, *IN_THE_BROWSER),
+        help="this one alone; meta is Instagram and Facebook",
+    )
     command.set_defaults(run=disconnect)
 
     command = commands.add_parser("feed-url", help="print the secret calendar URL of a tenant")
@@ -185,7 +275,7 @@ def main(argv: Sequence[str] | None = None, config: Settings = settings) -> int:
             arguments.run(arguments, config, tenants, store)
         finally:
             store.close()
-    except (RuntimeError, meta.GraphError) as error:
+    except (RuntimeError, ChannelError) as error:
         print(f"admin: {error}", file=sys.stderr)
         return 1
     return 0

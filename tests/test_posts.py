@@ -104,6 +104,8 @@ async def test_a_planned_post_waits_and_its_media_are_kept(client, fake, fake_as
         "collaborators": [],
         "place_id": "",
         "first_comment": "",
+        "tiktok": None,
+        "youtube": None,
         "targets": [{"channel": "instagram"} | waiting, {"channel": "facebook"} | waiting],
         "created_at": utc(0),
         "updated_at": utc(0),
@@ -195,12 +197,12 @@ async def test_a_video_goes_out_as_a_reel_with_its_cover(client, fake, fake_asse
         (
             {"seconds": 90.5},
             "media: Facebook takes a video of at most 90 seconds, and this one has 90.5. It can go "
-            "to Instagram alone.",
+            "to another channel.",
         ),
         (
             {"width": 1080, "height": 2340},
             "media: Facebook takes a video from 9:16 to 16:9 only, and this one has 1080 x 2340 "
-            "pixels. It can go to Instagram alone.",
+            "pixels. It can go to another channel.",
         ),
         (
             {"width": 1920, "height": 800},
@@ -209,7 +211,7 @@ async def test_a_video_goes_out_as_a_reel_with_its_cover(client, fake, fake_asse
         (
             {"width": 360, "height": 640},
             "media: Facebook takes a video of at least 540 pixels on the shorter side, and this "
-            "one has 360 x 640 pixels. It can go to Instagram alone.",
+            "one has 360 x 640 pixels. It can go to another channel.",
         ),
         (
             {"width": 854, "height": 480},
@@ -267,18 +269,22 @@ async def test_a_time_with_an_offset_is_taken(client, publish_at, seconds):
         ({"text": "x" * 20_001}, "text: String should have at most 20000 characters."),
         ({"channels": ...}, "channels: Field required."),
         ({"channels": []}, "channels: List should have at least 1 item"),
-        ({"channels": ["linkedin"]}, "channels.0: Input should be 'instagram' or 'facebook'."),
+        (
+            {"channels": ["threads"]},
+            "channels.0: Input should be 'instagram', 'facebook', 'tiktok', 'youtube' or "
+            "'linkedin'.",
+        ),
         ({"media": []}, "media: List should have at least 1 item"),
         ({"media": [output(1)] * 21}, "media: List should have at most 20 items"),
         ({"media": [output(1), output(2, "studio")]}, "media: Every entry must be the URL of a"),
-        ({"media": ["https://files.example/o/acme/x/card.pdf"]}, "media: Every entry must be"),
+        ({"media": ["https://files.example/o/acme/x/card.gif"]}, "media: Every entry must be"),
         ({"media": ["https://files.example/o/acme/../studio/x/a.png"]}, "media: Every entry must"),
         ({"media": ["https://files.example/o/acme/x/card.png?a=b"]}, "media: Every entry must be"),
         ({"media": ["https://elsewhere.example/o/acme/x/card.png"]}, "media: Every entry must be"),
-        ({"media": [film(1, "studio")]}, "media: Every entry must be the URL of a PNG that this"),
+        ({"media": [film(1, "studio")]}, "media: Every entry must be the URL of a PNG or a PDF"),
         ({"media": [film(1).replace(".mp4", ".mov")]}, "media: Every entry must be the URL of a"),
-        ({"media": [film(1), output(2)]}, "media: A video is a post of its own, without images or"),
-        ({"media": [film(1), film(1)]}, "media: A video is a post of its own, without images or"),
+        ({"media": [film(1), output(2)]}, "media: A post with a video shows nothing else."),
+        ({"media": [film(1), film(1)]}, "media: A post with a video shows nothing else."),
         ({"media": [film(1)], "alt_texts": ["A film"]}, "alt_texts: Only images have them, and "),
         ({"media": [film(1)], "alt_texts": ["", ""]}, "alt_texts: Give one per image, so 1 in "),
         ({"cover": output(2)}, "cover: Only a video has one, and this post shows images."),
@@ -293,7 +299,7 @@ async def test_a_time_with_an_offset_is_taken(client, publish_at, seconds):
         ({"collaborators": ["Acme GmbH"]}, "collaborators.0: must be the user name of an Instagra"),
         (
             {"collaborators": ["partner"], "channels": ["facebook"]},
-            "collaborators: Only Instagram has them, and the post does not go there.",
+            "collaborators: Only Instagram takes this, and the post does not go there.",
         ),
         ({"place_id": "Berlin"}, "place_id: must be the number of a Facebook page with an address"),
         ({"place_id": 42}, "place_id: Input should be a valid string."),
@@ -648,7 +654,7 @@ async def test_channels_can_be_changed(client):
         (
             {},
             "Give at least one of text, channels, media, cover, alt_texts, ai_generated, "
-            "collaborators, place_id, first_comment, publish_at.",
+            "collaborators, place_id, first_comment, tiktok, youtube, publish_at.",
         ),
         ({"text": ""}, "text: String should have at least 1 character."),
         ({"text": None}, "text: Input should be a valid string."),
@@ -658,7 +664,7 @@ async def test_channels_can_be_changed(client):
         ({"id": "po_1"}, "id: Extra inputs are not permitted."),
         ({"channels": ["instagram"]}, "text: Instagram takes at most 2200 characters"),
         ({"alt_texts": ["One", "Two"]}, "alt_texts: Give one per image, so 1 in this post"),
-        ({"collaborators": ["partner"]}, "collaborators: Only Instagram has them"),
+        ({"collaborators": ["partner"]}, "collaborators: Only Instagram takes this"),
         ({"first_comment": None}, "first_comment: Input should be a valid string."),
     ],
 )

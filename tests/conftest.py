@@ -20,6 +20,14 @@ os.environ["LOG_FORMAT"] = "text"
 for name in (
     "LATE_TOLERANCE_MINUTES",
     "MAX_SCHEDULE_DAYS",
+    "PUBLIC_API_URL",
+    "TIKTOK_CLIENT_ID",
+    "TIKTOK_CLIENT_SECRET",
+    "YOUTUBE_CLIENT_ID",
+    "YOUTUBE_CLIENT_SECRET",
+    "LINKEDIN_CLIENT_ID",
+    "LINKEDIN_CLIENT_SECRET",
+    "LINKEDIN_API_VERSION",
     "MAIL_FROM",
     "SMTP_HOST",
     "SMTP_PORT",
@@ -42,10 +50,13 @@ import httpx  # noqa: E402
 import pytest  # noqa: E402
 from asgi_lifespan import LifespanManager  # noqa: E402
 
-from app import assets, meta  # noqa: E402
+from app import assets, linkedin, meta, tiktok, youtube  # noqa: E402
+from app import channel as channels  # noqa: E402
+from app.channel import SignIn, Tokens  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.store import (  # noqa: E402
+    OPTIONS,
     Claim,
     Connection,
     Medium,
@@ -57,12 +68,17 @@ from app.store import (  # noqa: E402
 from app.times import Clock  # noqa: E402
 from tests.fake_assets import FakeAssets  # noqa: E402
 from tests.fake_graph import INSTAGRAM_ID, PAGE_ID, TOKEN, FakeGraph  # noqa: E402
+from tests.fake_linkedin import MEMBER_ID, FakeLinkedIn  # noqa: E402
+from tests.fake_platform import FakeStorage  # noqa: E402
+from tests.fake_tiktok import OPEN_ID, FakeTikTok  # noqa: E402
+from tests.fake_youtube import CHANNEL_ID, FakeYouTube  # noqa: E402
 
 NOW = 1_798_100_000
 HOUR = 3600
+DAY = 24 * HOUR
 TEXT = "First line of the caption\n\nAnd the rest"
 KEPT = "https://files.example/p/acme/kept/card.png"
-UNTIL = NOW + 7 * 24 * HOUR
+UNTIL = NOW + 7 * DAY
 VIDEO = Medium(
     "https://files.example/o/acme/1/video_1a2b3c4d.mp4",
     "https://files.example/p/acme/kept/video_1a2b3c4d.mp4",
@@ -72,6 +88,20 @@ VIDEO = Medium(
     height=1920,
 )
 COVER = Medium("https://files.example/o/acme/2/cover.png", KEPT, UNTIL)
+APPS = {
+    "public_api_url": "https://api.example",
+    "tiktok_client_id": "id-of-the-app-at-tiktok",
+    "tiktok_client_secret": "secret-of-the-app-at-tiktok",
+    "youtube_client_id": "id-of-the-app-at-youtube",
+    "youtube_client_secret": "secret-of-the-app-at-youtube",
+    "linkedin_client_id": "id-of-the-app-at-linkedin",
+    "linkedin_client_secret": "secret-of-the-app-at-linkedin",
+}
+ACCOUNTS = {
+    "tiktok": (OPEN_ID, "acme"),
+    "youtube": (CHANNEL_ID, "Acme Films"),
+    "linkedin": (MEMBER_ID, "Ada Acme"),
+}
 
 
 def key_hash(key: str) -> str:
@@ -129,6 +159,21 @@ def connect(config: Settings, tenant: str, **changes: Any) -> None:
         store.connect(connection_of(tenant, **changes), TOKEN)
 
 
+def agree(
+    config: Settings, channel: str, *, tenant: str = "acme", at: int = NOW, **tokens: Any
+) -> None:
+    """Connects the account of a tenant the way its owner does it in the browser."""
+    values = {
+        "access": "access-token-of-the-test-suite",
+        "access_until": at + 60 * DAY,
+        "refresh": None if channel == "linkedin" else "refresh-token-of-the-test-suite",
+    }
+    account = SignIn(*ACCOUNTS[channel], Tokens(**(values | tokens)))
+    with stored(config) as store:
+        link = store.new_link(tenant, channel, "team@acme.example", at)
+        assert store.grant(link, account, at)
+
+
 def post_of(
     post_id: str = "po_1",
     *,
@@ -148,7 +193,7 @@ def post_of(
             for number in range(slides)
         ),
         "targets": tuple(Target(channel) for channel in channels),
-    }
+    } | {channel: kind() for channel, kind in OPTIONS.items() if channel in channels}
     return Post(id=post_id, **(values | changes))
 
 
@@ -193,8 +238,10 @@ def no_network(monkeypatch):
 
 @pytest.fixture
 def no_delays(monkeypatch):
-    for name in ("RETRY_DELAYS_S", "POLL_DELAYS_S", "VIDEO_POLL_DELAYS_S", "CONFIRM_DELAYS_S"):
-        monkeypatch.setattr(meta, name, (0.0,) * len(getattr(meta, name)))
+    for module in (meta, tiktok, youtube, linkedin):
+        for name in [name for name in vars(module) if name.endswith("_DELAYS_S")]:
+            monkeypatch.setattr(module, name, (0.0,) * len(getattr(module, name)))
+    monkeypatch.setattr(linkedin, "PAUSE_S", 0.0)
 
 
 @pytest.fixture
@@ -216,6 +263,12 @@ def config(tmp_path):
 
 
 @pytest.fixture
+def with_apps(config):
+    """The settings of a service with an app at every platform that wants one."""
+    return config.model_copy(update=APPS)
+
+
+@pytest.fixture
 def fake_assets(monkeypatch):
     """The contentgun-assets that every client made during the test talks to."""
     service = FakeAssets()
@@ -233,3 +286,34 @@ def fake(monkeypatch):
     new_client = meta.new_client
     monkeypatch.setattr(meta, "new_client", lambda: new_client(httpx.MockTransport(graph_api)))
     return graph_api
+
+
+class Platforms:
+    """The platforms whose accounts are connected in the browser, and the storage that their files
+    come from, each under its hosts."""
+
+    def __init__(self) -> None:
+        self.storage = FakeStorage()
+        self.tiktok = FakeTikTok()
+        self.youtube = FakeYouTube()
+        self.linkedin = FakeLinkedIn()
+        self._hosts = {
+            "files.example": self.storage,
+            "business-api.tiktok.com": self.tiktok,
+            "www.googleapis.com": self.youtube,
+            "oauth2.googleapis.com": self.youtube,
+            "api.linkedin.com": self.linkedin,
+            "www.linkedin.com": self.linkedin,
+        }
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        return await self._hosts[request.url.host](request)
+
+
+@pytest.fixture
+def platforms(monkeypatch):
+    """What every client for these platforms that is made during the test talks to."""
+    fakes = Platforms()
+    new_client = channels.new_client
+    monkeypatch.setattr(channels, "new_client", lambda: new_client(httpx.MockTransport(fakes)))
+    return fakes

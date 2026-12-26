@@ -5,10 +5,27 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from app.assets import Assets, is_video
+from app.assets import Assets
+from app.channel import PRIVATE, PUBLIC, utf16_length
 from app.config import Settings
 from app.errors import ApiError
-from app.store import CANCELLED, FACEBOOK, INSTAGRAM, SCHEDULED, Medium, Post, Store, Target
+from app.files import is_document, is_video
+from app.store import (
+    CANCELLED,
+    FACEBOOK,
+    INSTAGRAM,
+    LINKEDIN,
+    META,
+    NAMES,
+    OPTIONS,
+    SCHEDULED,
+    TIKTOK,
+    YOUTUBE,
+    Medium,
+    Post,
+    Store,
+    Target,
+)
 from app.times import DAY_S, Clock, timestamp
 
 logger = logging.getLogger(__name__)
@@ -24,6 +41,16 @@ MIN_FACEBOOK_SIDE = 540
 FACEBOOK_RATIO = 16 / 9
 # A common size such as 1366 x 768 is not exactly 16:9.
 RATIO_TOLERANCE = 0.01
+MAX_TIKTOK_CHARS = 2200
+MAX_TIKTOK_CHARS_WITH_IMAGES = 4000
+MAX_TIKTOK_SECONDS = 600
+MIN_TIKTOK_SIDE = 360
+MAX_YOUTUBE_BYTES = 5000
+MAX_YOUTUBE_TITLE_CHARS = 100
+MAX_LINKEDIN_CHARS = 3000
+MAX_LINKEDIN_COMMENT_CHARS = 1250
+LINKEDIN_RATIO = 2.4
+IMAGES, A_VIDEO, A_PDF = "images", "a video", "a PDF"
 KEEP_S = 7 * DAY_S
 SAME_POST_S = 10 * 60
 LAST_CHANGE_S = 60
@@ -31,6 +58,15 @@ LAST_CHANGE_S = 60
 PAST_S = 60
 IMAGE = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+\.png")
 VIDEO = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+\.mp4")
+DOCUMENT = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+\.pdf")
+# What not every channel takes. A post can have it as soon as it goes to one of these channels; the
+# others leave it out.
+ONLY_ON = {
+    "collaborators": (INSTAGRAM,),
+    "place_id": META,
+    "ai_generated": (INSTAGRAM, FACEBOOK, TIKTOK, YOUTUBE),
+    "alt_texts": (INSTAGRAM, FACEBOOK, LINKEDIN),
+}
 
 
 def new_id() -> str:
@@ -38,8 +74,9 @@ def new_id() -> str:
 
 
 class Posts:
-    """What a tenant may create, change and cancel, and until when. content are the fields of a post
-    that need no work: text, ai_generated, collaborators, place_id and first_comment."""
+    """What a tenant may create, change and cancel, and until when. content are the fields of a
+    post that need no work, such as text and place_id, and the settings for single channels, see
+    OPTIONS."""
 
     def __init__(self, store: Store, assets: Assets, config: Settings, clock: Clock):
         self._store = store
@@ -67,6 +104,7 @@ class Posts:
         """Stores a post. Without a time it is due at once."""
         now = int(self._clock())
         publish_at = now if publish_at is None else publish_at
+        content |= _options(channels, {name: content.pop(name, None) for name in OPTIONS})
         post = Post(
             id=new_id(),
             tenant=tenant,
@@ -82,8 +120,11 @@ class Posts:
         self._check_time(publish_at, now)
         self._check_outputs(tenant, media)
         self._check_cover(tenant, cover)
-        self._check_media(media, cover, alt_texts)
-        kept = await self._assets.keep(tenant, _names(media, cover), publish_at + KEEP_S)
+        self._check_media(media, cover, alt_texts, channels)
+        self._check_tiktok(post, media)
+        kept = await self._assets.keep(
+            tenant, _names(media, cover), publish_at + KEEP_S, jpeg=_needs_jpeg(channels, media)
+        )
         post = replace(post, media=_media(kept, media, alt_texts), cover=kept.get(cover))
         self._check_video(post)
         same = self._store.add_post(post, now - SAME_POST_S)
@@ -122,10 +163,12 @@ class Posts:
         if before.publish_at - now <= LAST_CHANGE_S:
             raise ApiError(409, "The post is due within a minute and can no longer be changed.")
 
+        given = {name: content.pop(name, None) for name in OPTIONS}
         after = replace(before, updated_at=now, **content)
         if channels is not None:
             self._check_channels(tenant, channels)
             after = replace(after, targets=_targets(channels))
+        after = replace(after, **_options(_channels(after), given, before))
         if publish_at is not None:
             self._check_time(publish_at, now)
             after = replace(after, publish_at=publish_at)
@@ -146,13 +189,19 @@ class Posts:
             covered = cover
         if alt_texts is not None:
             described = alt_texts
-        self._check_media(sources, covered, described)
+        self._check_media(sources, covered, described, _channels(after))
+        self._check_tiktok(after, sources)
 
         kept = {medium.source_url: medium for medium in before.files}
         until = after.publish_at + KEEP_S
-        swapped = media is not None or cover is not None
-        if swapped or any(medium.expires_at < until for medium in before.files):
-            kept = await self._assets.keep(tenant, _names(sources, covered), until)
+        jpeg = _needs_jpeg(_channels(after), sources)
+        if (
+            media is not None
+            or cover is not None
+            or any(medium.expires_at < until for medium in before.files)
+            or (jpeg and not all(medium.jpeg_url for medium in before.media))
+        ):
+            kept = await self._assets.keep(tenant, _names(sources, covered), until, jpeg=jpeg)
         after = replace(after, media=_media(kept, sources, described), cover=kept.get(covered))
         self._check_video(after)
 
@@ -188,28 +237,54 @@ class Posts:
             )
 
     def _check_channels(self, tenant: str, channels: Sequence[str]) -> None:
-        connection = self._store.connection(tenant)
-        connected = () if connection is None else connection.channels
+        connected = [account.channel for account in self._store.channels(tenant)]
         for channel in channels:
-            if channel not in [account.channel for account in connected]:
-                raise ApiError(
-                    400, f"channels: {channel.capitalize()} is not connected for this tenant."
-                )
+            if channel not in connected:
+                raise ApiError(400, f"channels: {NAMES[channel]} is not connected for this tenant.")
 
     def _check_content(self, post: Post) -> None:
-        if INSTAGRAM not in [target.channel for target in post.targets]:
-            if post.collaborators:
-                raise ApiError(
-                    400, "collaborators: Only Instagram has them, and the post does not go there."
-                )
-            return
-        for field, text in (("text", post.text), ("first_comment", post.first_comment)):
-            if len(text) > MAX_INSTAGRAM_CHARS:
-                raise ApiError(
-                    400,
-                    f"{field}: Instagram takes at most {MAX_INSTAGRAM_CHARS} characters, "
-                    f"and this text has {len(text)}.",
-                )
+        channels = _channels(post)
+        for field in ("collaborators", "place_id", "ai_generated"):
+            if getattr(post, field):
+                _check_goes_there(field, channels)
+        if post.first_comment and not any(post.takes_comment(channel) for channel in channels):
+            raise ApiError(
+                400,
+                "first_comment: TikTok takes none, and YouTube none on a video that is private or "
+                "made for kids. The post goes nowhere else.",
+            )
+        if INSTAGRAM in channels:
+            _check_length("text", post.text, INSTAGRAM, MAX_INSTAGRAM_CHARS)
+            _check_length("first_comment", post.first_comment, INSTAGRAM, MAX_INSTAGRAM_CHARS)
+        if YOUTUBE in channels:
+            self._check_youtube(post)
+        if LINKEDIN in channels:
+            text, comment = post.text, post.first_comment
+            _check_length("text", text, LINKEDIN, MAX_LINKEDIN_CHARS, length=utf16_length(text))
+            _check_length(
+                "first_comment",
+                comment,
+                LINKEDIN,
+                MAX_LINKEDIN_COMMENT_CHARS,
+                length=utf16_length(comment),
+            )
+
+    def _check_youtube(self, post: Post) -> None:
+        title = post.youtube.title
+        if any(sign in title for sign in "<>\r\n"):
+            raise ApiError(400, "youtube.title: YouTube takes one line without < and >.")
+        if any(sign in post.text for sign in "<>"):
+            raise ApiError(400, "text: YouTube takes no text with < or >.")
+        length = utf16_length(title or post.title)
+        if length > MAX_YOUTUBE_TITLE_CHARS:
+            named = "this one" if title else "the first line of the text, which stands in for it,"
+            raise ApiError(
+                400,
+                f"youtube.title: YouTube takes at most {MAX_YOUTUBE_TITLE_CHARS} characters, and "
+                f"{named} has {length}.",
+            )
+        size = len(post.text.encode())
+        _check_length("text", post.text, YOUTUBE, MAX_YOUTUBE_BYTES, length=size, unit="bytes")
 
     def _check_time(self, publish_at: int, now: int) -> None:
         if publish_at < now - PAST_S:
@@ -228,11 +303,11 @@ class Posts:
         return f"{self._config.public_files_url}/o/{tenant}/"
 
     def _check_outputs(self, tenant: str, media: Sequence[str]) -> None:
-        if not all(self._is_output(tenant, url, IMAGE, VIDEO) for url in media):
+        if not all(self._is_output(tenant, url, IMAGE, VIDEO, DOCUMENT) for url in media):
             raise ApiError(
                 400,
-                "media: Every entry must be the URL of a PNG that this tenant rendered with "
-                '"output": "url", or of a video that it uploaded, so it starts with '
+                "media: Every entry must be the URL of a PNG or a PDF that this tenant rendered "
+                'with "output": "url", or of a video that it uploaded, so it starts with '
                 f"{self._outputs(tenant)}.",
             )
 
@@ -244,21 +319,39 @@ class Posts:
                 f'"url", so it starts with {self._outputs(tenant)}.',
             )
 
-    def _check_media(self, media: Sequence[str], cover: str, alt_texts: Sequence[str]) -> None:
-        if any(is_video(url) for url in media):
-            if len(media) > 1:
+    def _check_media(
+        self,
+        media: Sequence[str],
+        cover: str,
+        alt_texts: Sequence[str],
+        channels: Sequence[str],
+    ) -> None:
+        shows = _kind_of(media)
+        if any(alt_texts):
+            _check_goes_there("alt_texts", channels)
+            if shows != IMAGES:
                 raise ApiError(
-                    400, "media: A video is a post of its own, without images or another video."
+                    400, f"alt_texts: Only images have them, and this post shows {shows}."
                 )
-            if any(alt_texts):
-                raise ApiError(
-                    400, "alt_texts: Only images have them, and this post shows a video."
-                )
-        elif cover:
+        if cover and shows != A_VIDEO:
             raise ApiError(
                 400,
-                "cover: Only a video has one, and this post shows images. An empty text removes "
+                f"cover: Only a video has one, and this post shows {shows}. An empty text removes "
                 "it.",
+            )
+        if shows != IMAGES and len(media) > 1:
+            raise ApiError(400, f"media: A post with {shows} shows nothing else.")
+        if shows == A_PDF and set(channels) != {LINKEDIN}:
+            raise ApiError(
+                400, "media: Only LinkedIn takes a PDF, so such a post can go nowhere else."
+            )
+        if shows == IMAGES and YOUTUBE in channels:
+            raise ApiError(400, "media: YouTube takes a video only, and this post shows images.")
+        if shows == IMAGES and LINKEDIN in channels and len(media) > 1:
+            raise ApiError(
+                400,
+                "media: LinkedIn takes one image. It shows a carousel as a PDF, in a post of its "
+                "own that goes to LinkedIn alone.",
             )
         if alt_texts and len(alt_texts) != len(media):
             raise ApiError(
@@ -267,30 +360,152 @@ class Posts:
                 "for an image without one.",
             )
 
+    def _check_tiktok(self, post: Post, media: Sequence[str]) -> None:
+        options, shows = post.tiktok, _kind_of(media)
+        if options is None:
+            return
+        if shows == A_VIDEO and options.privacy != PUBLIC:
+            raise ApiError(
+                400,
+                f'tiktok.privacy: A video can only be "{PUBLIC}" there. TikTok lets no app choose '
+                "for one.",
+            )
+        if options.paid_partnership and options.privacy == PRIVATE:
+            raise ApiError(
+                400, "tiktok.paid_partnership: TikTok does not take one in a private post."
+            )
+        if options.cover_at is not None and shows != A_VIDEO:
+            raise ApiError(400, "tiktok.cover_at: Only a video has a cover.")
+        limit = MAX_TIKTOK_CHARS if shows == A_VIDEO else MAX_TIKTOK_CHARS_WITH_IMAGES
+        length, unit = utf16_length(post.text), f"characters with {shows}"
+        _check_length("text", post.text, TIKTOK, limit, length=length, unit=unit)
+
     def _check_video(self, post: Post) -> None:
-        """What Facebook does not take. The limits of Instagram are wider, and contentgun-assets
-        checks them when a video is uploaded."""
-        video = post.video
-        if video is None or FACEBOOK not in [target.channel for target in post.targets]:
+        """What single channels do not take. The limits of Instagram are the widest, and
+        contentgun-assets checks them when a video is uploaded."""
+        if post.video is None:
             return
-        size = f"{video.width} x {video.height} pixels"
-        shorter, longer = sorted((video.width, video.height))
-        if video.seconds > MAX_FACEBOOK_SECONDS:
-            reason = (
-                f"of at most {MAX_FACEBOOK_SECONDS} seconds, and this one has {video.seconds:g}"
+        for channel, limits in VIDEO_LIMITS.items():
+            if channel in _channels(post) and (reason := limits(post.video)) is not None:
+                raise ApiError(
+                    400,
+                    f"media: {NAMES[channel]} takes a video {reason}. It can go to another "
+                    "channel.",
+                )
+        if post.tiktok is not None and (post.tiktok.cover_at or 0) > post.video.seconds:
+            raise ApiError(
+                400, f"tiktok.cover_at: The video ends after {post.video.seconds:g} seconds."
             )
-        elif longer / shorter > FACEBOOK_RATIO * (1 + RATIO_TOLERANCE):
-            reason = f"from 9:16 to 16:9 only, and this one has {size}"
-        elif shorter < MIN_FACEBOOK_SIDE:
-            reason = (
-                f"of at least {MIN_FACEBOOK_SIDE} pixels on the shorter side, and this one "
-                f"has {size}"
-            )
-        else:
-            return
-        raise ApiError(
-            400, f"media: Facebook takes a video {reason}. It can go to Instagram alone."
+
+
+def _beyond_facebook(video: Medium) -> str | None:
+    shorter, longer = sorted((video.width, video.height))
+    if video.seconds > MAX_FACEBOOK_SECONDS:
+        return f"of at most {MAX_FACEBOOK_SECONDS} seconds, and this one has {video.seconds:g}"
+    if longer / shorter > FACEBOOK_RATIO * (1 + RATIO_TOLERANCE):
+        return f"from 9:16 to 16:9 only, and this one has {_size(video)}"
+    if shorter < MIN_FACEBOOK_SIDE:
+        return (
+            f"of at least {MIN_FACEBOOK_SIDE} pixels on the shorter side, and this one has "
+            f"{_size(video)}"
         )
+    return None
+
+
+def _beyond_tiktok(video: Medium) -> str | None:
+    if video.seconds > MAX_TIKTOK_SECONDS:
+        return f"of at most {MAX_TIKTOK_SECONDS} seconds, and this one has {video.seconds:g}"
+    if min(video.width, video.height) < MIN_TIKTOK_SIDE:
+        return (
+            f"of at least {MIN_TIKTOK_SIDE} pixels on the shorter side, and this one has "
+            f"{_size(video)}"
+        )
+    return None
+
+
+def _beyond_linkedin(video: Medium) -> str | None:
+    shorter, longer = sorted((video.width, video.height))
+    if longer / shorter > LINKEDIN_RATIO:
+        return f"from 1:2.4 to 2.4:1 only, and this one has {_size(video)}"
+    return None
+
+
+VIDEO_LIMITS = {
+    FACEBOOK: _beyond_facebook,
+    TIKTOK: _beyond_tiktok,
+    LINKEDIN: _beyond_linkedin,
+}
+
+
+def _size(video: Medium) -> str:
+    return f"{video.width} x {video.height} pixels"
+
+
+def _check_goes_there(field: str, channels: Sequence[str]) -> None:
+    takers = ONLY_ON[field]
+    if not set(takers) & set(channels):
+        *others, last = [NAMES[channel] for channel in takers]
+        named = f"{', '.join(others)} and {last} take" if others else f"{last} takes"
+        raise ApiError(400, f"{field}: Only {named} this, and the post does not go there.")
+
+
+def _check_length(
+    field: str,
+    text: str,
+    channel: str,
+    limit: int,
+    *,
+    length: int | None = None,
+    unit: str = "characters",
+) -> None:
+    """length is how long the platform takes the text for, if that is not its characters."""
+    length = len(text) if length is None else length
+    if length > limit:
+        counted = "this text has" if length == len(text) else "by its count this text has"
+        raise ApiError(
+            400, f"{field}: {NAMES[channel]} takes at most {limit} {unit}, and {counted} {length}."
+        )
+
+
+def _options(
+    channels: Sequence[str],
+    given: Mapping[str, Mapping[str, Any] | None],
+    before: Post | None = None,
+) -> dict[str, Any]:
+    """The settings for single channels, for each one that the post goes to: those that are given,
+    those that it had before, or the defaults."""
+    options = {}
+    for channel, kind in OPTIONS.items():
+        settings = given[channel]
+        if channel not in channels:
+            if settings is not None:
+                raise ApiError(
+                    400,
+                    f"{channel}: These are settings for {NAMES[channel]}, and the post does not go "
+                    "there.",
+                )
+            options[channel] = None
+        elif settings is not None:
+            options[channel] = kind(**settings)
+        else:
+            options[channel] = (before and getattr(before, channel)) or kind()
+    return options
+
+
+def _kind_of(media: Sequence[str]) -> str:
+    """What a post shows, as an error calls it."""
+    if any(is_video(url) for url in media):
+        return A_VIDEO
+    return A_PDF if any(is_document(url) for url in media) else IMAGES
+
+
+def _needs_jpeg(channels: Sequence[str], media: Sequence[str]) -> bool:
+    """TikTok takes no PNG as an image of a post, only as the cover of a video."""
+    return TIKTOK in channels and _kind_of(media) == IMAGES
+
+
+def _channels(post: Post) -> list[str]:
+    return [target.channel for target in post.targets]
 
 
 def _targets(channels: Sequence[str]) -> tuple[Target, ...]:
@@ -299,9 +514,10 @@ def _targets(channels: Sequence[str]) -> tuple[Target, ...]:
 
 def _names(media: Sequence[str], cover: str) -> dict[str, str]:
     """What an error calls each file of a post."""
-    names = {}
+    shows, names = _kind_of(media), {}
     for number, url in enumerate(media, start=1):
-        names.setdefault(url, "media: The video" if is_video(url) else f"media: Image {number}")
+        one = {A_VIDEO: "The video", A_PDF: "The PDF"}.get(shows, f"Image {number}")
+        names.setdefault(url, f"media: {one}")
     return names | ({cover: "cover: The image"} if cover else {})
 
 

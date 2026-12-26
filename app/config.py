@@ -22,6 +22,14 @@ class Settings(BaseSettings):
     assets_keep_key: str = ""
     data_dir: Path = ROOT_DIR / "data"
     graph_api_version: str = Field(default="v27.0", pattern=r"^v[0-9]+\.[0-9]+$")
+    public_api_url: str = ""
+    tiktok_client_id: str = ""
+    tiktok_client_secret: str = ""
+    youtube_client_id: str = ""
+    youtube_client_secret: str = ""
+    linkedin_client_id: str = ""
+    linkedin_client_secret: str = ""
+    linkedin_api_version: str = Field(default="202611", pattern=r"^[0-9]{6}$")
     late_tolerance_minutes: int = Field(default=60, ge=1)
     # contentgun-assets keeps a file 199 days at most, and Posts asks for 7 days after the post.
     max_schedule_days: int = Field(default=180, ge=1, le=192)
@@ -48,7 +56,7 @@ class Settings(BaseSettings):
     def ignore_case(cls, value: object) -> object:
         return value.strip().lower() if isinstance(value, str) else value
 
-    @field_validator("public_files_url", "assets_base_url")
+    @field_validator("public_files_url", "assets_base_url", "public_api_url")
     @classmethod
     def without_slash(cls, value: str) -> str:
         return value.strip().rstrip("/")
@@ -64,6 +72,26 @@ class Settings(BaseSettings):
     @property
     def api_key_list(self) -> list[str]:
         return [key.strip() for key in self.api_keys.split(",") if key.strip()]
+
+    @property
+    def apps(self) -> dict[str, tuple[str, str]]:
+        """The id and the secret of ContentGun's app at every platform that has one here."""
+        apps = {
+            "tiktok": (self.tiktok_client_id, self.tiktok_client_secret),
+            "youtube": (self.youtube_client_id, self.youtube_client_secret),
+            "linkedin": (self.linkedin_client_id, self.linkedin_client_secret),
+        }
+        return {
+            channel: (client_id.strip(), secret.strip())
+            for channel, (client_id, secret) in apps.items()
+            if client_id or secret
+        }
+
+    def connect_url(self, channel: str, state: str = "") -> str:
+        """The link with this secret. Without one it is where the platform sends the owner of an
+        account back to, and its app has to name the same address. TikTok takes it only with the
+        slash at its end."""
+        return f"{self.public_api_url}/connect/{channel}/{state}"
 
 
 def _check_address(name: str, value: str, example: str) -> None:
@@ -93,6 +121,19 @@ def _check_mail(config: Settings) -> None:
         )
 
 
+def _check_apps(config: Settings) -> None:
+    for channel, app in config.apps.items():
+        if not all(app):
+            name = channel.upper()
+            raise RuntimeError(
+                f"{name}_CLIENT_ID and {name}_CLIENT_SECRET go together: set both or neither."
+            )
+    if config.apps:
+        _check_address("PUBLIC_API_URL", config.public_api_url, "https://api.contentgun.de")
+        if not config.public_api_url.startswith("https://"):
+            raise RuntimeError("PUBLIC_API_URL must start with https://, or no platform takes it.")
+
+
 def check(config: Settings) -> None:
     """What the service and its admin commands cannot work without."""
     token_key = config.token_key.strip()
@@ -107,6 +148,7 @@ def check(config: Settings) -> None:
     _check_address("ASSETS_BASE_URL", config.assets_base_url, "http://assets:8010")
     if not config.assets_keep_key.strip():
         raise RuntimeError("ASSETS_KEEP_KEY must be set, to the KEEP_KEY of contentgun-assets.")
+    _check_apps(config)
     _check_mail(config)
 
 

@@ -2,12 +2,25 @@ import asyncio
 import logging
 import smtplib
 import ssl
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
 
 from app.config import Settings
-from app.store import COMMENT, COVER, FAILED, LABEL, PUBLISHED, UNKNOWN, Claim, Connection
+from app.store import (
+    COMMENT,
+    COVER,
+    FAILED,
+    LABEL,
+    NAMES,
+    PUBLISHED,
+    UNKNOWN,
+    Claim,
+    Connection,
+    Grant,
+    Link,
+)
 from app.times import LOCAL_ZONE, local
 
 logger = logging.getLogger(__name__)
@@ -110,6 +123,39 @@ this post went out on {channel}, but not all of it worked out:
 ContentGun does not try again. Please look at the post and add there what is missing.
 """
 
+REMINDER_SUBJECT = "ContentGun: {channel} bitte neu verbinden / Please connect {channel} again"
+REMINDER_BODY = """\
+Guten Tag,
+
+auf diesem Account kann ContentGun nur noch bis zum {until_de} veröffentlichen:
+
+  Kanal:   {channel}
+  Account: {account}
+
+Danach verlangt {channel} eine neue Zustimmung, und geplante Posts schlagen dort ohne sie fehl. \
+Bitte öffnen Sie diesen Link und stimmen Sie mit demselben Account noch einmal zu:
+
+  {link}
+
+Der Link funktioniert einmal und bis zum {link_until_de}.
+
+--------------------
+
+Hello,
+
+ContentGun can publish to this account only until {until_en}:
+
+  Channel: {channel}
+  Account: {account}
+
+After that, {channel} wants the consent once more, and without it planned posts will fail there. \
+Please open this link and agree again with the same account:
+
+  {link}
+
+The link works once and until {link_until_en}.
+"""
+
 MAILS = {
     FAILED: (FAILED_SUBJECT, FAILED_BODY),
     UNKNOWN: (UNKNOWN_SUBJECT, UNKNOWN_BODY),
@@ -125,7 +171,7 @@ MISSING = {
 }
 
 
-def failure_mail(claim: Claim, connection: Connection, sender: str) -> EmailMessage:
+def failure_mail(claim: Claim, connection: Connection | Grant, sender: str) -> EmailMessage:
     """What the one who connected a tenant is told about a target that did not work out, or not in
     full, in German and in English: nobody knows here which of the two they read."""
     post, target = claim.post, claim.target
@@ -138,7 +184,7 @@ def failure_mail(claim: Claim, connection: Connection, sender: str) -> EmailMess
     accounts = {account.channel: account.name for account in connection.channels}
     when = local(post.publish_at)
     texts = {
-        "channel": claim.channel.capitalize(),
+        "channel": NAMES[claim.channel],
         "title": post.title,
         "post_id": post.id,
         "account": accounts.get(claim.channel, "-"),
@@ -150,10 +196,32 @@ def failure_mail(claim: Claim, connection: Connection, sender: str) -> EmailMess
         "missing_de": "\n".join(german for german, _ in missing),
         "missing_en": "\n".join(english for _, english in missing),
     }
+    return _message(subject, body, texts, sender, connection.notify)
+
+
+def reminder_mail(grant: Grant, link: Link, address: str, sender: str) -> EmailMessage:
+    """What the one who connected an account is told before its owner has to agree again. address is
+    that of the link."""
+    until, link_until = local(grant.until), local(link.expires_at)
+    texts = {
+        "channel": NAMES[grant.channel],
+        "account": grant.name,
+        "link": address,
+        "until_de": until.strftime("%d.%m.%Y"),
+        "until_en": until.strftime("%Y-%m-%d"),
+        "link_until_de": link_until.strftime("%d.%m.%Y"),
+        "link_until_en": link_until.strftime("%Y-%m-%d"),
+    }
+    return _message(REMINDER_SUBJECT, REMINDER_BODY, texts, sender, grant.notify)
+
+
+def _message(
+    subject: str, body: str, texts: Mapping[str, object], sender: str, to: str
+) -> EmailMessage:
     message = EmailMessage()
     message["Subject"] = subject.format(**texts)
     message["From"] = sender
-    message["To"] = connection.notify
+    message["To"] = to
     message["Date"] = format_datetime(datetime.now(UTC))
     message["Message-ID"] = make_msgid(domain="contentgun.invalid")
     message["Auto-Submitted"] = "auto-generated"
@@ -162,13 +230,14 @@ def failure_mail(claim: Claim, connection: Connection, sender: str) -> EmailMess
 
 
 class Notifier:
-    """Tells who connected a tenant that a target did not work out, or not in full: by mail, or with
-    MAIL=console by a line in the log, which leaves out the text of the post."""
+    """Tells who connected a tenant that a target did not work out, or not in full, and when the
+    consent for an account is about to end: by mail, or with MAIL=console by a line in the log,
+    which leaves out the text of the post and the link."""
 
     def __init__(self, config: Settings):
         self._config = config
 
-    async def tell(self, claim: Claim, connection: Connection) -> None:
+    async def tell(self, claim: Claim, connection: Connection | Grant) -> None:
         if self._config.mail == "console":
             logger.info(
                 "MAIL=console, so no mail goes out about tenant=%s channel=%s post=%s",
@@ -178,6 +247,18 @@ class Notifier:
             )
             return
         message = failure_mail(claim, connection, self._config.mail_from)
+        await asyncio.to_thread(self._send, message)
+
+    async def remind(self, grant: Grant, link: Link) -> None:
+        if self._config.mail == "console":
+            logger.info(
+                "MAIL=console, so no mail goes out about the consent of tenant=%s channel=%s",
+                grant.tenant,
+                grant.channel,
+            )
+            return
+        address = self._config.connect_url(link.channel, link.state)
+        message = reminder_mail(grant, link, address, self._config.mail_from)
         await asyncio.to_thread(self._send, message)
 
     def _send(self, message: EmailMessage) -> None:

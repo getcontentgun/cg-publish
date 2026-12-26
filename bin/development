@@ -80,7 +80,7 @@ try:
     if (settings.data_dir / DATABASE).exists():
         store = open_store(settings)
         store.check_tokens()
-        connected = [connection.tenant for connection in store.connections()]
+        connected = store.connected()
         store.close()
 except RuntimeError as error:
     sys.exit(str(error))
@@ -90,6 +90,7 @@ print(settings.data_dir)
 print(settings.graph_api_version)
 print(f"{settings.assets_base_url}, media under {settings.public_files_url}")
 print(settings.smtp_host.strip() if settings.mail == "smtp" else "none goes out, MAIL=console")
+print(", ".join(settings.connect_url(channel) for channel in settings.apps) or "none")
 PY
 )"; then
     exit 1
@@ -100,6 +101,7 @@ report "data" "$(sed -n '3p' <<<"${state}")"
 report "graph" "$(sed -n '4p' <<<"${state}")"
 report "assets" "$(sed -n '5p' <<<"${state}")"
 report "mail" "$(sed -n '6p' <<<"${state}")"
+report "apps" "$(sed -n '7p' <<<"${state}")"
 
 if command -v lsof >/dev/null 2>&1; then
     listeners="$(lsof -ti "tcp:${port}" -sTCP:LISTEN || true)"

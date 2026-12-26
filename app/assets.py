@@ -8,6 +8,7 @@ from app.auth import TENANT_HEADER
 from app.concurrency import each
 from app.config import Settings
 from app.errors import ApiError, as_sentence
+from app.files import is_video
 from app.store import Medium
 
 logger = logging.getLogger(__name__)
@@ -18,7 +19,10 @@ VIDEO_TIMEOUT_S = 100.0
 CONCURRENCY = 4
 REFUSALS = (400, 404, 409, 410, 422)
 UNAVAILABLE = "The storage of the media is not available, retry later."
-VIDEO_SUFFIX = ".mp4"
+NO_JPEG = (
+    "media: TikTok takes no PNG, and contentgun-assets does not make JPEG copies yet. Leave tiktok "
+    "out, or give a video."
+)
 
 
 def new_client(
@@ -31,10 +35,6 @@ def new_client(
         timeout=TIMEOUT_S,
         trust_env=False,
     )
-
-
-def is_video(source_url: str) -> bool:
-    return source_url.endswith(VIDEO_SUFFIX)
 
 
 def _length_and_size(body: dict[str, Any]) -> dict[str, Any] | None:
@@ -54,22 +54,29 @@ class Assets:
     def __init__(self, client: httpx.AsyncClient):
         self._client = client
 
-    async def keep(self, tenant: str, names: Mapping[str, str], until: int) -> dict[str, Medium]:
+    async def keep(
+        self, tenant: str, names: Mapping[str, str], until: int, *, jpeg: bool = False
+    ) -> dict[str, Medium]:
         """The media behind the URLs of outputs, kept until a time. names says for each URL what a
-        refusal calls it. Asking again for one that is kept already prolongs it."""
+        refusal calls it. With jpeg, each picture is kept as a JPEG as well. Asking again for one
+        that is kept already prolongs it."""
 
         async def one(_: int, source_url: str) -> Medium:
-            return await self._keep(tenant, names[source_url], source_url, until)
+            return await self._keep(tenant, names[source_url], source_url, until, jpeg)
 
         kept = await each(list(names), one, CONCURRENCY)
         return {medium.source_url: medium for medium in kept}
 
-    async def _keep(self, tenant: str, name: str, source_url: str, until: int) -> Medium:
+    async def _keep(
+        self, tenant: str, name: str, source_url: str, until: int, jpeg: bool
+    ) -> Medium:
+        # Only with a use for it: an older contentgun-assets refuses the field.
+        wanted = {"jpeg": True} if jpeg else {}
         try:
             response = await self._client.post(
                 "/v1/files/keep",
                 headers={TENANT_HEADER: tenant},
-                json={"url": source_url, "until": until},
+                json={"url": source_url, "until": until} | wanted,
                 timeout=VIDEO_TIMEOUT_S if is_video(source_url) else TIMEOUT_S,
             )
         except httpx.RequestError as error:
@@ -82,6 +89,12 @@ class Assets:
         body = body if isinstance(body, dict) else {}
         url, expires_at, said = body.get("url"), body.get("expires_at"), body.get("error")
         details = _length_and_size(body) if is_video(source_url) else {}
+        if jpeg:
+            jpeg_url = body.get("jpeg_url")
+            details = {"jpeg_url": jpeg_url}
+            unknown = str(said).startswith("jpeg:")
+            if unknown or (response.is_success and not isinstance(jpeg_url, str)):
+                raise ApiError(400, NO_JPEG)
         if (
             response.is_success
             and isinstance(url, str)

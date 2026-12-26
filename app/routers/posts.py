@@ -1,11 +1,11 @@
 import re
+from dataclasses import asdict
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
 from pydantic_core import PydanticCustomError
 
-from app.accounts import Accounts
 from app.auth import CurrentTenant
 from app.errors import ApiError
 from app.insights import numbers_of
@@ -42,7 +42,9 @@ def _place_id(value: str) -> str:
 
 
 Text = Annotated[str, Field(min_length=1, max_length=MAX_TEXT_CHARS)]
-Channels = Annotated[list[Literal["instagram", "facebook"]], Field(min_length=1)]
+Channels = Annotated[
+    list[Literal["instagram", "facebook", "tiktok", "youtube", "linkedin"]], Field(min_length=1)
+]
 Media = Annotated[list[str], Field(min_length=1, max_length=MAX_MEDIA)]
 AltText = Annotated[str, Field(max_length=MAX_ALT_TEXT_CHARS)]
 Collaborators = Annotated[
@@ -61,6 +63,26 @@ def _with_plus(value: object) -> object:
 QueryMoment = Annotated[Moment | None, BeforeValidator(_with_plus)]
 
 
+class TikTok(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    privacy: Literal["public", "friends", "followers", "private"] = "public"
+    comments: bool = True
+    duet: bool = True
+    stitch: bool = True
+    own_brand: bool = False
+    paid_partnership: bool = False
+    cover_at: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None = None
+
+
+class YouTube(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    title: str = ""
+    privacy: Literal["public", "unlisted", "private"] = "public"
+    made_for_kids: bool = False
+
+
 class Draft(BaseModel):
     # Without a time a post is published at once, so a misspelled publish_at must not be ignored.
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -74,6 +96,8 @@ class Draft(BaseModel):
     collaborators: Collaborators = []
     place_id: PlaceId = ""
     first_comment: Comment = ""
+    tiktok: TikTok = None
+    youtube: YouTube = None
     # Not optional: null would leave open whether "at once" is meant.
     publish_at: Moment = None
 
@@ -90,6 +114,8 @@ class Change(BaseModel):
     collaborators: Collaborators = None
     place_id: PlaceId = None
     first_comment: Comment = None
+    tiktok: TikTok = None
+    youtube: YouTube = None
     publish_at: Moment = None
 
 
@@ -109,6 +135,8 @@ def _public(post: Post) -> dict[str, Any]:
         "collaborators": post.collaborators,
         "place_id": post.place_id,
         "first_comment": post.first_comment,
+        "tiktok": None if post.tiktok is None else asdict(post.tiktok),
+        "youtube": None if post.youtube is None else asdict(post.youtube),
         "targets": [
             {
                 "channel": target.channel,
@@ -165,10 +193,10 @@ async def get_post(request: Request, post_id: str, tenant: CurrentTenant) -> dic
 
 @router.get("/v1/posts/{post_id}/insights")
 async def get_insights(request: Request, post_id: str, tenant: CurrentTenant) -> dict:
-    posts: Posts = request.app.state.posts
-    accounts: Accounts = request.app.state.accounts
+    state = request.app.state
+    posts: Posts = state.posts
     post = posts.get(tenant.name, post_id)
-    targets = await numbers_of(post, accounts)
+    targets = await numbers_of(post, state.accounts, state.store, int(state.clock()))
     return {"ok": True, "insights": {"id": post.id, "targets": targets}}
 
 

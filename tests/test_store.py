@@ -5,10 +5,13 @@ from dataclasses import replace
 import pytest
 
 from app import store as store_module
+from app.channel import SignIn, TikTokOptions, Tokens, YouTubeOptions
 from app.crypto import SealError, Vault
-from app.store import MIGRATIONS, Channel, Medium, Store, Target
-from tests.conftest import COVER, HOUR, KEPT, NOW, TOKEN_KEY, VIDEO, connection_of, post_of
+from app.store import LINK_S, MIGRATIONS, Channel, Medium, Store, Target
+from tests.conftest import COVER, DAY, HOUR, KEPT, NOW, TOKEN_KEY, VIDEO, connection_of, post_of
 from tests.fake_graph import INSTAGRAM_ID, PAGE_ID, TOKEN
+
+TOKENS = Tokens("the-access-token", NOW + DAY, "the-refresh-token", NOW + 365 * DAY)
 
 
 @pytest.fixture
@@ -48,7 +51,8 @@ def test_a_page_without_instagram_has_one_channel(store):
 def test_connecting_again_replaces_the_connection(store):
     store.connect(connection_of("acme"), TOKEN)
     store.connect(connection_of("acme", page_id="42", notify="new@acme.example"), "another-token")
-    assert store.connections() == [connection_of("acme", page_id="42", notify="new@acme.example")]
+    connection = connection_of("acme", page_id="42", notify="new@acme.example")
+    assert store.connections("acme") == [connection]
     assert store.token("acme") == "another-token"
 
 
@@ -58,7 +62,7 @@ def test_disconnecting_deletes_the_connection_of_that_tenant(store):
     assert store.disconnect("acme") is True
     assert store.disconnect("acme") is False
     assert (store.connection("acme"), store.token("acme")) == (None, None)
-    assert [connection.tenant for connection in store.connections()] == ["studio"]
+    assert store.connected() == ["studio"]
 
 
 def test_no_file_holds_the_token_in_plain_text(store, path):
@@ -67,6 +71,96 @@ def test_no_file_holds_the_token_in_plain_text(store, path):
     assert {file.name for file in files} >= {"publish.sqlite3", "publish.sqlite3-wal"}
     assert not any(TOKEN.encode() in file.read_bytes() for file in files)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def grant(store, channel, tokens=TOKENS, tenant="acme", at=NOW):
+    link = store.new_link(tenant, channel, "team@acme.example", at)
+    assert store.grant(link, SignIn(f"{channel}-1", f"Acme at {channel}", tokens), at) is True
+    return link
+
+
+def test_an_account_from_the_browser_comes_back_with_its_tokens(store, path):
+    store.connect(connection_of("acme"), TOKEN)
+    grant(store, "youtube", Tokens("another-access-token", NOW, "another-refresh-token"))
+    grant(store, "tiktok")
+    assert [channel.channel for channel in store.channels("acme")] == [
+        "instagram",
+        "facebook",
+        "tiktok",
+        "youtube",
+    ]
+    assert store.channels("acme")[2] == Channel("tiktok", "tiktok-1", "Acme at tiktok")
+    assert store.tokens("acme", "tiktok") == TOKENS
+    assert store.tokens("acme", "linkedin") is None
+    assert [grant.until for grant in store.grants("acme")] == [NOW + 365 * DAY, None]
+    stored = b"".join(file.read_bytes() for file in path.parent.iterdir())
+    assert not any(token.encode() in stored for token in (TOKENS.access, TOKENS.refresh))
+    assert TOKENS.access not in repr(store.grants("acme"))
+
+
+def test_a_link_works_once_and_only_the_latest_one(store):
+    first = store.new_link("acme", "tiktok", "a@acme.example", NOW)
+    assert first.expires_at == NOW + LINK_S
+    other = store.new_link("acme", "youtube", "a@acme.example", NOW)
+    second = store.new_link("acme", "tiktok", "b@acme.example", NOW)
+    assert (store.link(first.state), store.link(second.state)) == (None, second)
+    account = SignIn("tiktok-1", "acme", TOKENS)
+    assert store.grant(first, account, NOW) is False
+    assert store.grant(second, account, NOW) is True
+    assert store.grant(second, account, NOW) is False
+    assert (store.link(second.state), store.link(other.state)) == (None, other)
+    assert [grant.notify for grant in store.grants("acme")] == ["b@acme.example"]
+
+
+def test_new_tokens_are_stored_only_in_place_of_the_ones_they_came_from(store):
+    grant(store, "tiktok")
+    after = Tokens("new-access-token", NOW + 2 * DAY, "new-refresh-token", NOW + 365 * DAY)
+    store.renew("acme", "tiktok", TOKENS, after)
+    assert store.tokens("acme", "tiktok") == after
+    store.renew("acme", "tiktok", TOKENS, TOKENS)
+    assert store.tokens("acme", "tiktok") == after
+    assert store.withdraw("acme", "tiktok") is True
+    store.renew("acme", "tiktok", after, TOKENS)
+    assert (store.tokens("acme", "tiktok"), store.withdraw("acme", "tiktok")) == (None, False)
+
+
+def test_who_has_to_agree_again_is_named_until_they_were_told(store):
+    grant(store, "youtube", Tokens("a", NOW, "r", None))
+    grant(store, "linkedin", Tokens("a", NOW + 60 * DAY))
+    grant(store, "tiktok", tenant="studio")
+
+    def ending(before, connected_before=NOW):
+        return [(grant.tenant, grant.channel) for grant in store.ending(before, connected_before)]
+
+    assert ending(NOW + 60 * DAY - 1) == []
+    assert ending(NOW + 60 * DAY) == [("acme", "linkedin")]
+    assert ending(NOW + 365 * DAY) == [("acme", "linkedin"), ("studio", "tiktok")]
+    assert ending(NOW + 365 * DAY, NOW - 1) == []
+    (linkedin,) = store.grants("acme")[1:]
+    store.reminded(linkedin, NOW)
+    assert ending(NOW + 365 * DAY) == [("studio", "tiktok")]
+    grant(store, "linkedin", Tokens("a", NOW + 60 * DAY))
+    assert ending(NOW + 60 * DAY) == [("acme", "linkedin")]
+
+
+def test_a_failed_post_is_told_to_the_one_who_connected_its_channel(store):
+    assert store.contact("acme", "tiktok") is None
+    store.connect(connection_of("acme", notify="meta@acme.example"), TOKEN)
+    grant(store, "tiktok")
+    assert store.contact("acme", "tiktok").notify == "team@acme.example"
+    assert store.contact("acme", "facebook").notify == "meta@acme.example"
+    # Its own connection is gone, so any other one has to do.
+    store.withdraw("acme", "tiktok")
+    assert store.contact("acme", "tiktok").notify == "meta@acme.example"
+
+
+def test_another_token_key_does_not_open_the_accounts_from_the_browser(store, path):
+    grant(store, "youtube")
+    store.check_tokens()
+    other = Store(path, Vault("another-key-of-at-least-32-characters"))
+    with pytest.raises(RuntimeError, match="'acme' does not open. TOKEN_KEY is not the one"):
+        other.check_tokens()
+    other.close()
 
 
 def test_the_same_token_is_sealed_differently_every_time():
@@ -193,6 +287,34 @@ def test_a_post_of_the_second_version_keeps_its_images_and_has_no_cover(path, mo
     store.close()
 
 
+def test_a_post_of_the_third_version_has_no_settings_for_single_channels(path, monkeypatch):
+    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:3])
+    older = Store(path, Vault(TOKEN_KEY))
+    older.connect(connection_of("acme"), TOKEN)
+    older.close()
+    monkeypatch.undo()
+    database = sqlite3.connect(path)
+    with database:
+        database.execute(
+            """INSERT INTO posts (id, tenant, text, publish_at, created_at, updated_at)
+            VALUES ('po_1', 'acme', 'Text', 1, 2, 3)"""
+        )
+        database.execute(
+            """INSERT INTO post_media (post_id, position, source_url, url, expires_at)
+            VALUES ('po_1', 1, 'source', ?, 4)""",
+            (KEPT,),
+        )
+        database.execute(
+            "INSERT INTO targets (post_id, channel, status) VALUES ('po_1', 'facebook', 'failed')"
+        )
+    database.close()
+    store = Store(path, Vault(TOKEN_KEY))
+    post = store.post("acme", "po_1")
+    assert (post.tiktok, post.youtube, post.media[0].jpeg_url) == (None, None, "")
+    assert (store.token("acme"), store.grants("acme")) == (TOKEN, [])
+    store.close()
+
+
 def test_the_database_of_a_newer_service_stops_the_start(store, path):
     database = sqlite3.connect(path)
     database.execute(f"PRAGMA user_version = {len(MIGRATIONS) + 1}")
@@ -247,6 +369,48 @@ def test_a_video_comes_back_with_its_length_its_size_and_its_cover(store):
     plain = replace(store.post("acme", "po_1"), cover=None)
     assert store.replace_post(store.post("acme", "po_1"), plain) is True
     assert store.post("acme", "po_1").files == (VIDEO,)
+
+
+def test_settings_for_single_channels_come_back(store):
+    post = post_of(
+        channels=["tiktok", "youtube"],
+        media=(VIDEO,),
+        tiktok=TikTokOptions(duet=False, own_brand=True, cover_at=1.5),
+        youtube=YouTubeOptions(title="Grüße", privacy="unlisted"),
+    )
+    store.add_post(post, NOW)
+    assert store.post("acme", "po_1") == post
+    plain = replace(post, youtube=None, targets=(Target("tiktok"),))
+    assert store.replace_post(post, plain) is True
+    assert store.post("acme", "po_1") == plain
+
+
+@pytest.mark.parametrize(
+    ("options", "parts"),
+    [
+        ({}, ("cover", "comment")),
+        ({"privacy": "unlisted"}, ("cover", "comment")),
+        ({"privacy": "private"}, ("cover",)),
+        ({"made_for_kids": True}, ("cover",)),
+    ],
+)
+def test_what_follows_a_post_depends_on_its_channel(store, options, parts):
+    post = post_of(
+        channels=["instagram", "facebook", "tiktok", "youtube", "linkedin"],
+        media=(VIDEO,),
+        cover=COVER,
+        ai_generated=True,
+        first_comment="Read more",
+        youtube=YouTubeOptions(**options),
+    )
+    store.add_post(post, NOW)
+    assert {claim.channel: claim.parts for claim in store.claim_due(NOW)} == {
+        "instagram": ("comment",),
+        "facebook": ("cover", "comment"),
+        "tiktok": (),
+        "youtube": parts,
+        "linkedin": ("comment",),
+    }
 
 
 def test_a_video_needs_no_label_after_it_is_out(store):

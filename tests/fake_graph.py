@@ -1,17 +1,15 @@
-import asyncio
 import json
 import re
-from collections import defaultdict
-from dataclasses import dataclass
 from typing import Any
 
 import httpx
+
+from tests.fake_platform import PICTURE, Call, FakePlatform
 
 PAGE_ID = "1234567890"
 INSTAGRAM_ID = "17841400000000000"
 TOKEN = "system-user-token-of-the-test-suite"
 PAGE_TOKEN = "page-token-of-the-test-suite"
-PICTURE = b"the bytes of a picture"
 
 # The status of a video and of its phases uploading, processing and publishing.
 VIDEO_STATES = {
@@ -39,26 +37,14 @@ def failure(
     return httpx.Response(status, json={"error": {"message": message, **error}})
 
 
-@dataclass(frozen=True)
-class Call:
-    """One request. kind is the edge a POST goes to, or edit when it goes to the object itself, the
-    first field a GET asks for, insights or delete. The steps of a reel are start, upload and
-    finish, and file is a file of the storage."""
-
-    kind: str
-    path: str
-    body: dict[str, Any]
-    request: httpx.Request
-
-
-class FakeGraph:
-    """The part of the Graph API the service uses, with its containers. It records every request,
-    and answers with what answer() queued for that kind of request before it answers as Meta
-    does when all is well."""
+class FakeGraph(FakePlatform):
+    """The part of the Graph API the service uses, with its containers. The kind of a request is the
+    edge a POST goes to, or edit when it goes to the object itself, the first field a GET asks for,
+    insights or delete. The steps of a reel are start, upload and finish, and file is a file of the
+    storage."""
 
     def __init__(self) -> None:
-        self.calls: list[Call] = []
-        self.slept: list[float] = []
+        super().__init__()
         self.page: dict[str, Any] = {
             "name": "Acme GmbH",
             "instagram_business_account": {"id": INSTAGRAM_ID, "username": "acme"},
@@ -101,41 +87,17 @@ class FakeGraph:
         }
         self.most_at_once = 0
         self._at_once = 0
-        self._queued: dict[str, list[httpx.Response | Exception]] = defaultdict(list)
-        self._held: dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
         self._ids = 0
-
-    def answer(self, kind: str, *answers: httpx.Response | Exception) -> None:
-        self._queued[kind].extend(answers)
-
-    def hold(self, kind: str) -> tuple[asyncio.Event, asyncio.Event]:
-        """Lets requests of a kind wait. The first event says that one has come in, setting the
-        second one lets them go on."""
-        self._held[kind] = asyncio.Event(), asyncio.Event()
-        return self._held[kind]
-
-    @property
-    def kinds(self) -> list[str]:
-        return [call.kind for call in self.calls]
-
-    def bodies(self, kind: str) -> list[dict[str, Any]]:
-        return [call.body for call in self.calls if call.kind == kind]
-
-    async def sleep(self, seconds: float) -> None:
-        self.slept.append(seconds)
-        await asyncio.sleep(0)
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         self._at_once += 1
         self.most_at_once = max(self.most_at_once, self._at_once)
         try:
-            await asyncio.sleep(0)
-            return await self._respond(request)
+            return await super().__call__(request)
         finally:
             self._at_once -= 1
 
-    @staticmethod
-    def _read(request: httpx.Request) -> Call:
+    def _read(self, request: httpx.Request) -> Call:
         address = f"{request.url.host}{request.url.path}"
         if address.startswith("files.example/"):
             return Call("file", address, {}, request)
@@ -155,22 +117,10 @@ class FakeGraph:
             kind = request.method.lower()
         return Call(kind, path, body, request)
 
-    async def _respond(self, request: httpx.Request) -> httpx.Response:
-        call = self._read(request)
-        kind, path, body = call.kind, call.path, call.body
-        self.calls.append(call)
-        if kind in self._held:
-            arrived, go_on = self._held[kind]
-            arrived.set()
-            await go_on.wait()
-        if self._queued[kind]:
-            queued = self._queued[kind].pop(0)
-            if isinstance(queued, Exception):
-                raise queued
-            return queued
-        if kind == "file":
+    def _respond(self, call: Call) -> httpx.Response:
+        if call.kind == "file":
             return httpx.Response(200, content=PICTURE)
-        return httpx.Response(200, json=getattr(self, f"_{kind}")(path, body))
+        return httpx.Response(200, json=getattr(self, f"_{call.kind}")(call.path, call.body))
 
     def _new_id(self, prefix: str) -> str:
         self._ids += 1

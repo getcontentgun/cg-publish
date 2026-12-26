@@ -1,4 +1,5 @@
 import fcntl
+import json
 import os
 import secrets
 import sqlite3
@@ -6,21 +7,40 @@ import tempfile
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TextIO
 
+from app.channel import SignIn, TikTokOptions, Tokens, YouTubeOptions, first_line
 from app.config import Settings
 from app.crypto import SealError, Vault
+from app.files import is_document
+from app.times import DAY_S
 
 DATABASE = "publish.sqlite3"
 SIDE_FILES = ("", "-wal", "-shm")
 LOCK_FILE = "publish.lock"
 BUSY_TIMEOUT_S = 10.0
+LINK_S = 7 * DAY_S
 
 FACEBOOK = "facebook"
 INSTAGRAM = "instagram"
-CHANNELS = (INSTAGRAM, FACEBOOK)
+TIKTOK = "tiktok"
+YOUTUBE = "youtube"
+LINKEDIN = "linkedin"
+NAMES = {
+    INSTAGRAM: "Instagram",
+    FACEBOOK: "Facebook",
+    TIKTOK: "TikTok",
+    YOUTUBE: "YouTube",
+    LINKEDIN: "LinkedIn",
+}
+CHANNELS = tuple(NAMES)
+# These two have one connection, with one token. Every other channel is connected in the browser.
+META = (INSTAGRAM, FACEBOOK)
+# What a post decides for one channel alone, in a field with the name of the channel. A post has it
+# exactly when it goes there.
+OPTIONS = {TIKTOK: TikTokOptions, YOUTUBE: YouTubeOptions}
 
 SCHEDULED = "scheduled"
 PUBLISHING = "publishing"
@@ -106,6 +126,32 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "ALTER TABLE targets ADD COLUMN cover_status TEXT",
         "ALTER TABLE targets ADD COLUMN cover_error TEXT",
     ),
+    (
+        """CREATE TABLE grants (
+            tenant TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            access_token TEXT NOT NULL,
+            access_until BIGINT NOT NULL,
+            refresh_token TEXT,
+            refresh_until BIGINT,
+            notify TEXT NOT NULL,
+            connected_at BIGINT NOT NULL,
+            reminded_at BIGINT,
+            PRIMARY KEY (tenant, channel)
+        )""",
+        """CREATE TABLE links (
+            tenant TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            state TEXT NOT NULL UNIQUE,
+            notify TEXT NOT NULL,
+            expires_at BIGINT NOT NULL,
+            PRIMARY KEY (tenant, channel)
+        )""",
+        "ALTER TABLE posts ADD COLUMN options TEXT NOT NULL DEFAULT '{}'",
+        "ALTER TABLE post_media ADD COLUMN jpeg_url TEXT NOT NULL DEFAULT ''",
+    ),
 )
 
 
@@ -118,8 +164,8 @@ class Channel:
 
 @dataclass(frozen=True)
 class Connection:
-    """The accounts one tenant publishes to. The token is not part of it: Store.token() is the
-    only way to it."""
+    """The accounts at Meta one tenant publishes to. The token is not part of it: Store.token() is
+    the only way to it."""
 
     tenant: str
     page_id: str
@@ -138,14 +184,46 @@ class Connection:
 
 
 @dataclass(frozen=True)
+class Grant:
+    """The account one tenant publishes to on a channel whose owner has agreed in the browser.
+    until is when they have to agree again, if the platform tells that. The tokens are not part of
+    it: Store.tokens() is the only way to them."""
+
+    tenant: str
+    channel: str
+    account_id: str
+    name: str
+    notify: str
+    connected_at: int
+    until: int | None
+
+    @property
+    def channels(self) -> tuple[Channel, ...]:
+        return (Channel(self.channel, self.account_id, self.name),)
+
+
+@dataclass(frozen=True)
+class Link:
+    """What the owner of an account opens to connect it to a tenant. state is its secret."""
+
+    tenant: str
+    channel: str
+    state: str
+    notify: str
+    expires_at: int
+
+
+@dataclass(frozen=True)
 class Medium:
-    """One picture of a post, or its video. source_url is the output it came as, url the copy that
-    contentgun-assets keeps for the post until expires_at. Only a video has a length and a size."""
+    """One picture of a post, its video or its PDF. source_url is the output it came as, url the
+    copy that contentgun-assets keeps for the post until expires_at. jpeg_url is a second copy of a
+    picture, for TikTok, which takes no PNG. Only a video has a length and a size."""
 
     source_url: str
     url: str
     expires_at: int
     alt_text: str = ""
+    jpeg_url: str = ""
     seconds: float | None = None
     width: int | None = None
     height: int | None = None
@@ -154,10 +232,11 @@ class Medium:
 @dataclass(frozen=True)
 class Target:
     """One channel of a post. committed_at is set right before the request that publishes: without
-    it nothing can be out. container_id is what Meta can be asked for afterwards, the container on
-    Instagram and the video on Facebook. The AI label, the cover and the comment are parts that are
-    added to a post that is out, so before that they have no status. comment_committed_at is set
-    right before the request that adds the comment."""
+    it nothing can be out. container_id is what the platform can be asked for afterwards: the
+    container on Instagram, the video on Facebook, and on TikTok and YouTube the id that comes with
+    the answer to that request. The AI label, the cover and the comment are parts that are added to
+    a post that is out, so before that they have no status. comment_committed_at is set right before
+    the request that adds the comment."""
 
     channel: str
     status: str = SCHEDULED
@@ -197,14 +276,20 @@ class Post:
     place_id: str = ""
     first_comment: str = ""
     cover: Medium | None = None
+    tiktok: TikTokOptions | None = None
+    youtube: YouTubeOptions | None = None
 
     @property
     def title(self) -> str:
-        return self.text.partition("\n")[0].strip()
+        return first_line(self.text)
 
     @property
     def video(self) -> Medium | None:
         return next((medium for medium in self.media if medium.seconds is not None), None)
+
+    @property
+    def document(self) -> Medium | None:
+        return next((medium for medium in self.media if is_document(medium.source_url)), None)
 
     @property
     def files(self) -> tuple[Medium, ...]:
@@ -213,6 +298,10 @@ class Post:
 
     def target(self, channel: str) -> Target:
         return next(target for target in self.targets if target.channel == channel)
+
+    def takes_comment(self, channel: str) -> bool:
+        """Whether a comment can be added there once the post is out."""
+        return self.youtube.takes_comments if channel == YOUTUBE else channel != TIKTOK
 
 
 @dataclass(frozen=True)
@@ -228,15 +317,14 @@ class Claim:
 
     @property
     def parts(self) -> tuple[str, ...]:
-        """What is added to the post once it is out. Instagram takes the AI label and the cover with
-        the post, and Facebook takes the label with a video."""
-        parts = []
-        if self.channel == FACEBOOK:
-            if self.post.ai_generated and self.post.video is None:
-                parts.append(LABEL)
-            if self.post.cover is not None:
-                parts.append(COVER)
-        if self.post.first_comment:
+        """What is added to the post once it is out. Every other channel takes the AI label and the
+        cover with the post, and Facebook takes the label with a video."""
+        post, parts = self.post, []
+        if self.channel == FACEBOOK and post.ai_generated and post.video is None:
+            parts.append(LABEL)
+        if self.channel in (FACEBOOK, YOUTUBE) and post.cover is not None:
+            parts.append(COVER)
+        if post.first_comment and post.takes_comment(self.channel):
             parts.append(COMMENT)
         return tuple(parts)
 
@@ -343,18 +431,158 @@ class Store:
             )
 
     def disconnect(self, tenant: str) -> bool:
-        """Deletes the connection of a tenant and its token. False if there was none."""
+        """Deletes the connection of a tenant to Meta and its token. False if there was none."""
         with self._transaction():
             deleted = self._db.execute("DELETE FROM connections WHERE tenant = ?", (tenant,))
         return deleted.rowcount > 0
+
+    def new_link(self, tenant: str, channel: str, notify: str, now: int) -> Link:
+        """A link in place of the one before it, which leads nowhere from then on."""
+        link = Link(tenant, channel, secrets.token_urlsafe(24), notify, now + LINK_S)
+        with self._transaction():
+            self._delete_of("links", tenant, channel)
+            self._db.execute(
+                "INSERT INTO links (tenant, channel, state, notify, expires_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (tenant, channel, link.state, notify, link.expires_at),
+            )
+        return link
+
+    def link(self, state: str) -> Link | None:
+        row = self._db.execute("SELECT * FROM links WHERE state = ?", (state,)).fetchone()
+        return None if row is None else _row_as(Link, row)
+
+    def grant(self, link: Link, account: SignIn, now: int) -> bool:
+        """Stores the account that a link has brought, in place of the one the tenant had there. A
+        link works once: False if it is used up or replaced."""
+        with self._transaction():
+            if self.link(link.state) is None:
+                return False
+            self._delete_of("links", link.tenant, link.channel)
+            self._delete_of("grants", link.tenant, link.channel)
+            self._db.execute(
+                """INSERT INTO grants (
+                    tenant, channel, account_id, name, notify, connected_at, access_token,
+                    access_until, refresh_token, refresh_until
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    link.tenant,
+                    link.channel,
+                    account.account_id,
+                    account.name,
+                    link.notify,
+                    now,
+                    *self._sealed(link.tenant, account.tokens),
+                ),
+            )
+        return True
+
+    def withdraw(self, tenant: str, channel: str) -> bool:
+        """Deletes the account of a tenant on a channel other than those of Meta, and its tokens.
+        False if there was none."""
+        with self._transaction():
+            return self._delete_of("grants", tenant, channel)
+
+    def _delete_of(self, table: str, tenant: str, channel: str) -> bool:
+        deleted = self._db.execute(
+            f"DELETE FROM {table} WHERE tenant = ? AND channel = ?", (tenant, channel)
+        )
+        return deleted.rowcount > 0
+
+    def grants(self, tenant: str) -> list[Grant]:
+        return self._grants("tenant = ?", tenant)
+
+    def ending(self, before: int, connected_before: int) -> list[Grant]:
+        """The accounts whose owner has to agree again before a time, and was not reminded of it
+        yet."""
+        return self._grants(
+            "until <= ? AND connected_at <= ? AND reminded_at IS NULL", before, connected_before
+        )
+
+    def reminded(self, grant: Grant, now: int) -> None:
+        with self._transaction():
+            self._db.execute(
+                """UPDATE grants SET reminded_at = ?
+                WHERE tenant = ? AND channel = ? AND connected_at = ?""",
+                (now, grant.tenant, grant.channel, grant.connected_at),
+            )
+
+    def _grants(self, condition: str, *values: object) -> list[Grant]:
+        rows = self._db.execute(
+            f"""SELECT * FROM (
+                SELECT *, CASE WHEN refresh_token IS NULL THEN access_until ELSE refresh_until END
+                AS until FROM grants
+            ) AS ends WHERE {condition}""",
+            values,
+        ).fetchall()
+        grants = [_row_as(Grant, row) for row in rows]
+        return sorted(grants, key=lambda grant: (grant.tenant, CHANNELS.index(grant.channel)))
+
+    def tokens(self, tenant: str, channel: str) -> Tokens | None:
+        row = self._db.execute(
+            "SELECT * FROM grants WHERE tenant = ? AND channel = ?", (tenant, channel)
+        ).fetchone()
+        if row is None:
+            return None
+        refresh = row["refresh_token"]
+        return Tokens(
+            self._vault.open(tenant, row["access_token"]),
+            row["access_until"],
+            None if refresh is None else self._vault.open(tenant, refresh),
+            row["refresh_until"],
+        )
+
+    def renew(self, tenant: str, channel: str, before: Tokens, after: Tokens) -> None:
+        """Stores the tokens that have replaced others, unless the account was disconnected or
+        connected again in the meantime."""
+        with self._transaction():
+            if self.tokens(tenant, channel) != before:
+                return
+            self._db.execute(
+                """UPDATE grants SET access_token = ?, access_until = ?, refresh_token = ?,
+                refresh_until = ? WHERE tenant = ? AND channel = ?""",
+                (*self._sealed(tenant, after), tenant, channel),
+            )
+
+    def _sealed(self, tenant: str, tokens: Tokens) -> tuple[str, int, str | None, int | None]:
+        refresh = tokens.refresh
+        return (
+            self._vault.seal(tenant, tokens.access),
+            tokens.access_until,
+            None if refresh is None else self._vault.seal(tenant, refresh),
+            tokens.refresh_until,
+        )
 
     def connection(self, tenant: str) -> Connection | None:
         row = self._db.execute("SELECT * FROM connections WHERE tenant = ?", (tenant,)).fetchone()
         return None if row is None else _row_as(Connection, row)
 
-    def connections(self) -> list[Connection]:
-        rows = self._db.execute("SELECT * FROM connections ORDER BY tenant").fetchall()
-        return [_row_as(Connection, row) for row in rows]
+    def connections(self, tenant: str) -> list[Connection | Grant]:
+        """Everything a tenant is connected to."""
+        connection = self.connection(tenant)
+        return [*([] if connection is None else [connection]), *self.grants(tenant)]
+
+    def connected(self) -> list[str]:
+        """The tenants that are connected to anything."""
+        rows = self._db.execute(
+            "SELECT tenant FROM connections UNION SELECT tenant FROM grants ORDER BY tenant"
+        ).fetchall()
+        return [row["tenant"] for row in rows]
+
+    def channels(self, tenant: str) -> list[Channel]:
+        """Every account a tenant publishes to."""
+        return [
+            channel for connection in self.connections(tenant) for channel in connection.channels
+        ]
+
+    def contact(self, tenant: str, channel: str) -> Connection | Grant | None:
+        """The connection whose owner is told about a post on a channel. Once the channel is
+        disconnected, any other one of the tenant."""
+        connections = self.connections(tenant)
+        for connection in connections:
+            if channel in [account.channel for account in connection.channels]:
+                return connection
+        return connections[0] if connections else None
 
     def token(self, tenant: str) -> str | None:
         row = self._db.execute(
@@ -365,21 +593,25 @@ class Store:
     def check_tokens(self) -> None:
         """Every stored token opens with the TOKEN_KEY of the service, or the start stops: a wrong
         key would otherwise show when the first scheduled post fails."""
-        for connection in self.connections():
+        for tenant in self.connected():
             try:
-                self.token(connection.tenant)
+                self.token(tenant)
+                for grant in self.grants(tenant):
+                    self.tokens(tenant, grant.channel)
             except SealError as exc:
                 raise RuntimeError(
                     f"{exc} TOKEN_KEY is not the one it was stored with. Set that one, or "
                     "connect the tenant again."
                 ) from None
 
-    def scheduled_posts(self, tenant: str) -> int:
+    def scheduled_posts(self, tenant: str, channels: Sequence[str] = CHANNELS) -> int:
+        """How many posts wait for their time on at least one of these channels."""
         row = self._db.execute(
-            """SELECT COUNT(DISTINCT posts.id) AS waiting
+            f"""SELECT COUNT(DISTINCT posts.id) AS waiting
             FROM posts JOIN targets ON targets.post_id = posts.id
-            WHERE posts.tenant = ? AND targets.status = 'scheduled'""",
-            (tenant,),
+            WHERE posts.tenant = ? AND targets.status = 'scheduled'
+            AND targets.channel IN ({", ".join("?" * len(channels))})""",
+            (tenant, *channels),
         ).fetchone()
         return row["waiting"]
 
@@ -424,11 +656,12 @@ class Store:
         return True
 
     def _insert(self, post: Post) -> None:
+        options = {name: getattr(post, name) for name in OPTIONS}
         self._db.execute(
             """INSERT INTO posts (
                 id, tenant, text, publish_at, created_at, updated_at, ai_generated, collaborators,
-                place_id, first_comment
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                place_id, first_comment, options
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 post.id,
                 post.tenant,
@@ -440,13 +673,17 @@ class Store:
                 " ".join(post.collaborators),
                 post.place_id,
                 post.first_comment,
+                json.dumps(
+                    {name: asdict(given) for name, given in options.items() if given is not None}
+                ),
             ),
         )
         cover = [] if post.cover is None else [(COVER_POSITION, post.cover)]
         self._db.executemany(
             """INSERT INTO post_media (
-                post_id, position, source_url, url, expires_at, alt_text, seconds, width, height
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                post_id, position, source_url, url, expires_at, alt_text, jpeg_url, seconds, width,
+                height
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [
                 (
                     post.id,
@@ -455,6 +692,7 @@ class Store:
                     medium.url,
                     medium.expires_at,
                     medium.alt_text,
+                    medium.jpeg_url,
                     medium.seconds,
                     medium.width,
                     medium.height,
@@ -515,10 +753,14 @@ class Store:
         ).fetchall()
         return [
             Post(
-                **{name: row[name] for name in row.keys()}
+                **{name: row[name] for name in row.keys() if name != "options"}
                 | {
                     "ai_generated": bool(row["ai_generated"]),
                     "collaborators": tuple(row["collaborators"].split()),
+                }
+                | {
+                    name: OPTIONS[name](**given)
+                    for name, given in json.loads(row["options"]).items()
                 },
                 media=tuple(media[row["id"]]),
                 cover=covers.get(row["id"]),
@@ -614,6 +856,11 @@ class Store:
                 os.replace(copy, target)
         except (OSError, sqlite3.Error) as exc:
             raise RuntimeError(f"{target}: The backup cannot be written: {exc}.") from None
+
+
+def platform(channel: str) -> str:
+    """Who answers for a channel, as an error calls it."""
+    return "Meta" if channel in META else NAMES[channel]
 
 
 def _row_as(kind: type, row: sqlite3.Row):

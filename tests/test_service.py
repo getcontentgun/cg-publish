@@ -10,6 +10,7 @@ from app.logs import JsonFormatter
 from app.main import create_app
 from tests.conftest import (
     API_KEY,
+    APPS,
     INTERNAL_KEY,
     bearer,
     connect,
@@ -120,6 +121,11 @@ async def test_the_one_tenant_of_api_keys_may_publish(tmp_path):
         (SMTP | {"smtp_password": ""}, "SMTP_USER and SMTP_PASSWORD go together"),
         (SMTP | {"mail_from": ""}, "MAIL_FROM must be a sender address"),
         (SMTP | {"mail_from": "a@b.example\nBcc: c@d.example"}, "MAIL_FROM must be a sender"),
+        (APPS | {"tiktok_client_secret": " "}, "TIKTOK_CLIENT_ID and TIKTOK_CLIENT_SECRET go toge"),
+        (APPS | {"youtube_client_id": ""}, "YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET go toget"),
+        (APPS | {"linkedin_client_id": ""}, "LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET go to"),
+        (APPS | {"public_api_url": ""}, "PUBLIC_API_URL must be"),
+        (APPS | {"public_api_url": "http://api.example"}, "PUBLIC_API_URL must start with https"),
     ],
 )
 def test_a_missing_or_wrong_setting_stops_the_start(tmp_path, changes, message):
@@ -133,6 +139,7 @@ def test_a_missing_or_wrong_setting_stops_the_start(tmp_path, changes, message):
         {"graph_api_version": "27.0"},
         {"graph_api_version": "v27"},
         {"graph_api_version": "v27.0/me"},
+        {"linkedin_api_version": "2026-11"},
         {"late_tolerance_minutes": "0"},
         {"max_schedule_days": "-1"},
         {"max_schedule_days": "193"},

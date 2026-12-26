@@ -4,7 +4,7 @@ import re
 from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 
-from app.store import FAILED, UNKNOWN, Post, Target
+from app.store import FAILED, NAMES, UNKNOWN, Post, Target
 from app.times import DAY_S
 
 PAST_S = 90 * DAY_S
@@ -44,9 +44,9 @@ def _summary(post: Post) -> str:
     if len(title) > TITLE_CHARS:
         title = f"{title[: TITLE_CHARS - 1].rstrip()}…"
     channels = [
-        f"{target.channel.capitalize()} {target.status}"
+        f"{NAMES[target.channel]} {target.status}"
         if target.status in (FAILED, UNKNOWN)
-        else target.channel.capitalize()
+        else NAMES[target.channel]
         for target in post.targets
     ]
     return f"{title} ({', '.join(channels)})"
@@ -54,7 +54,7 @@ def _summary(post: Post) -> str:
 
 def _state(target: Target) -> str:
     detail = target.permalink or target.error
-    state = f"{target.channel.capitalize()}: {target.status}"
+    state = f"{NAMES[target.channel]}: {target.status}"
     return f"{state}, {detail}" if detail else state
 
 

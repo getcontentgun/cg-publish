@@ -7,7 +7,7 @@ from email.message import EmailMessage
 import pytest
 
 from app.notify import Notifier
-from app.store import Claim, Target
+from app.store import Claim, Grant, Link, Target
 from tests.conftest import connection_of, post_of, settings_for
 
 WINTER = int(datetime(2026, 12, 24, 17, 30, tzinfo=UTC).timestamp())
@@ -178,10 +178,35 @@ async def test_mail_goes_out_encrypted_only(tmp_path, server, changes, steps):
     assert server.steps == steps
 
 
+GRANT = Grant("acme", "linkedin", "1", "Ada Acme", "team@acme.example", 1, WINTER)
+LINK = Link("acme", "linkedin", "the-state", "team@acme.example", SUMMER)
+
+
+async def test_a_reminder_brings_the_link_to_agree_again(tmp_path, server):
+    config = settings_for(tmp_path, public_api_url="https://api.example", **SMTP)
+    await Notifier(config).remind(GRANT, LINK)
+    (message,) = server.messages
+    assert message["To"] == "team@acme.example"
+    assert message["Subject"] == (
+        "ContentGun: LinkedIn bitte neu verbinden / Please connect LinkedIn again"
+    )
+    german, english = message.get_content().split("--------------------")
+    for part, until, link_until in (
+        (german, "bis zum 24.12.2026", "bis zum 01.07.2026"),
+        (english, "until 2026-12-24", "until 2026-07-01"),
+    ):
+        assert until in part and link_until in part
+        assert "Ada Acme" in part
+        assert "  https://api.example/connect/linkedin/the-state" in part.splitlines()
+
+
 async def test_mail_console_writes_a_line_without_the_text(tmp_path, server, caplog):
     caplog.set_level(logging.INFO)
-    await Notifier(settings_for(tmp_path)).tell(claim_of(), connection_of("acme"))
+    notifier = Notifier(settings_for(tmp_path))
+    await notifier.tell(claim_of(), connection_of("acme"))
+    await notifier.remind(GRANT, LINK)
     assert server.steps == []
     assert [record.getMessage() for record in caplog.records] == [
-        "MAIL=console, so no mail goes out about tenant=acme channel=instagram post=po_1"
+        "MAIL=console, so no mail goes out about tenant=acme channel=instagram post=po_1",
+        "MAIL=console, so no mail goes out about the consent of tenant=acme channel=linkedin",
     ]

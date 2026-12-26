@@ -1,11 +1,13 @@
 import asyncio
 import contextvars
 import logging
-from collections.abc import Awaitable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
+from functools import partial
 from typing import Any, TypeVar
 
-from app import meta
-from app.accounts import Accounts, NotPossible
+from app import tiktok
+from app.accounts import Account, Accounts, NotPossible
+from app.channel import PUBLIC, ChannelError, Content, Image, Prepared, Video
 from app.config import Settings
 from app.crypto import SealError
 from app.notify import Notifier
@@ -14,12 +16,16 @@ from app.store import (
     COVER,
     FAILED,
     LABEL,
+    LINKEDIN,
     PUBLISHED,
     PUBLISHING,
+    TIKTOK,
     UNKNOWN,
     Claim,
+    Grant,
     Post,
     Store,
+    platform,
 )
 from app.times import DAY_S, Clock
 
@@ -27,11 +33,16 @@ logger = logging.getLogger(__name__)
 
 INTERVAL_S = 30.0
 # Targets at a time. One with images sends up to meta.CONCURRENCY requests, one with a video a
-# single one, and the client has 100 connections. Meta works on a video for minutes, so videos are
-# counted apart, and no post with images has to wait for them.
+# single one, and the client has 100 connections. A video takes minutes on every channel, and on
+# the slow ones every post does, so these are counted apart, and no other post has to wait for them.
 CONCURRENCY = 8
 VIDEO_CONCURRENCY = 16
+SLOW = (TIKTOK, LINKEDIN)
 MAIL_PAUSE_S = 10 * 60
+# When the reminder goes out that the consent for an account ends. It can last for only a few days,
+# and then the reminder does not follow at once.
+REMIND_BEFORE_S = 7 * DAY_S
+REMIND_AFTER_S = DAY_S
 MAYBE_OUT = "The post may be out all the same, so look at the account before you create it again."
 MAYBE_THERE = "It may be there all the same, so look at the post before you add it by hand."
 
@@ -61,7 +72,7 @@ class Scheduler:
         self._slots = asyncio.Semaphore(CONCURRENCY)
         self._video_slots = asyncio.Semaphore(VIDEO_CONCURRENCY)
         self._sending: set[asyncio.Task] = set()
-        self._mail_pauses: dict[tuple[str, str], tuple[int, int]] = {}
+        self._mail_pauses: dict[tuple[str, ...], tuple[int, int]] = {}
         self._telling = False
         self._stopping = False
         self._loop: asyncio.Task | None = None
@@ -125,12 +136,13 @@ class Scheduler:
         return await asyncio.shield(task)
 
     async def _publish(self, claim: Claim) -> None:
-        async with self._slots if claim.post.video is None else self._video_slots:
+        takes_minutes = claim.post.video is not None or claim.channel in SLOW
+        async with self._video_slots if takes_minutes else self._slots:
             try:
                 self._check_late(claim)
                 channel = await self._accounts.open(claim.post.tenant, claim.channel)
                 prepared = await channel.prepare(_content(claim.post))
-            except (NotPossible, SealError, meta.GraphError) as error:
+            except (NotPossible, SealError, ChannelError) as error:
                 self._give_up(claim, FAILED, str(error))
                 return
             except Exception:
@@ -145,7 +157,7 @@ class Scheduler:
             sent = await self._to_the_end(self._send(claim, channel, prepared))
             if sent is not None and prepared.settles_later:
                 # Not to the end: the next start can ask for it as well.
-                sent = await self._settled(claim, channel.outcome(prepared.container_id))
+                sent = await self._settled(sent, channel.outcome(sent.target.container_id))
             if sent is not None:
                 await self._complete(sent, channel)
 
@@ -157,23 +169,24 @@ class Scheduler:
                 "due."
             )
 
-    async def _send(
-        self, claim: Claim, channel: meta.Instagram | meta.Facebook, prepared: meta.Prepared
-    ) -> Claim | None:
-        """Sends the request that publishes and stores what became of it, unless that has to be
-        asked for later."""
-        return await self._settled(
-            claim, channel.publish(prepared), known=not prepared.settles_later
-        )
+    async def _send(self, claim: Claim, channel: Account, prepared: Prepared) -> Claim | None:
+        """Sends the request that publishes and stores what became of it, or what to ask for that
+        with later."""
+        if prepared.settles_later:
+            return await self._settled(claim, channel.publish(prepared), self._waits)
+        return await self._settled(claim, channel.publish(prepared))
 
     async def _settled(
-        self, claim: Claim, answer: Awaitable[str | None], *, known: bool = True
+        self,
+        claim: Claim,
+        answer: Awaitable[str | None],
+        then: Callable[[Claim, str | None], Claim] | None = None,
     ) -> Claim | None:
         """Stores what became of a target that was sent, by an answer that is the id of its post or
         a failure. The target as it is then, or None if its post is not out."""
         try:
-            published_id = await answer
-        except meta.GraphError as error:
+            answered = await answer
+        except ChannelError as error:
             if error.unclear:
                 self._give_up(claim, UNKNOWN, f"{error.message} {MAYBE_OUT}")
             else:
@@ -183,16 +196,25 @@ class Scheduler:
             logger.exception("Publishing failed for tenant=%s", claim.post.tenant)
             self._give_up(claim, UNKNOWN, f"The service failed while it published. {MAYBE_OUT}")
             return None
-        return self._is_out(claim, published_id) if known else claim
+        return (then or self._is_out)(claim, answered)
+
+    def _waits(self, claim: Claim, container_id: str | None) -> Claim:
+        """Stores the id that a platform can be asked with only from its answer on, unless there
+        was one before."""
+        claim = self._store.reread(claim)
+        if claim.target.container_id is not None:
+            return claim
+        self._store.update_target(claim, self._now(), container_id=container_id)
+        return self._store.reread(claim)
 
     async def _settle(self, claim: Claim) -> None:
-        """Finds out about a target that was sent right before the service stopped. Images on
-        Facebook have nothing to ask for."""
+        """Finds out about a target that was sent right before the service stopped. Not every post
+        has something to ask for."""
         container_id, channel = claim.target.container_id, None
         if container_id is not None:
             try:
                 channel = await self._accounts.open(claim.post.tenant, claim.channel)
-            except (NotPossible, SealError, meta.GraphError) as error:
+            except (NotPossible, SealError, ChannelError) as error:
                 logger.info("Cannot ask for a post of tenant=%s: %s", claim.post.tenant, error)
         if channel is None:
             self._give_up(claim, UNKNOWN, f"The service stopped while it published. {MAYBE_OUT}")
@@ -210,18 +232,23 @@ class Scheduler:
             return
         try:
             channel = await self._accounts.open(claim.post.tenant, claim.channel)
-        except (NotPossible, SealError, meta.GraphError) as error:
+        except (NotPossible, SealError, ChannelError) as error:
             for part in claim.target.owed:
                 self._misses(claim, part, FAILED, str(error))
             return
         await self._complete(claim, channel)
 
-    async def _complete(self, claim: Claim, channel: meta.Instagram | meta.Facebook) -> None:
+    async def _complete(self, claim: Claim, channel: Account) -> None:
         """Does what needs the id of a post that is out: reads its address, then adds its parts."""
+        if claim.channel == TIKTOK and claim.target.published_id is None:
+            claim = await self._with_id(claim, channel)
         target = claim.target
         if target.published_id is None:
+            message = (
+                f"{platform(claim.channel)} did not tell the id of the post, so nothing can be "
+                "added to it."
+            )
             for part in target.owed:
-                message = "Meta did not tell the id of the post, so nothing can be added to it."
                 self._misses(claim, part, FAILED, message)
             return
         permalink = target.permalink or await channel.permalink(target.published_id)
@@ -238,10 +265,21 @@ class Scheduler:
             comment = channel.comment(target.published_id, claim.post.first_comment)
             await self._to_the_end(self._add(claim, COMMENT, comment))
 
+    async def _with_id(self, claim: Claim, channel: tiktok.TikTok) -> Claim:
+        """The target of a post that is out on TikTok, with the id of the post if TikTok tells it
+        soon. If it takes longer, the numbers ask for it once more."""
+        if claim.post.tiktok.privacy != PUBLIC:
+            return claim
+        published_id = await channel.post_id(claim.target.container_id, tiktok.ID_DELAYS_S)
+        if published_id is None:
+            return claim
+        self._store.update_target(claim, self._now(), published_id=published_id)
+        return self._store.reread(claim)
+
     async def _add(self, claim: Claim, part: str, request: Awaitable[None]) -> None:
         try:
             await request
-        except meta.GraphError as error:
+        except ChannelError as error:
             if error.unclear:
                 self._misses(claim, part, UNKNOWN, f"{error.message} {MAYBE_THERE}")
             else:
@@ -303,48 +341,76 @@ class Scheduler:
         """Sends the mails that are still to be sent. One that does not go out is tried again after
         a pause that doubles every time, up to a day."""
         try:
-            while waiting := [claim for claim in self._store.untold() if self._may_tell(claim)]:
-                for claim in waiting:
-                    await self._tell_one(claim)
+            while waiting := self._mails():
+                for about, mail in waiting:
+                    await self._try_to_tell(about, mail)
         finally:
             self._telling = False
 
-    def _may_tell(self, claim: Claim) -> bool:
-        _, until = self._mail_pauses.get((claim.post.id, claim.channel), (0, 0))
-        return until <= self._now()
+    def _mails(self) -> list[tuple[tuple[str, ...], Callable[[], Awaitable[None]]]]:
+        """What sends each mail, by the tenant, the channel and the post that it is about, but for
+        those that wait for another try."""
+        now = self._now()
+        mails = {
+            (claim.post.tenant, claim.channel, claim.post.id): partial(self._tell_of, claim)
+            for claim in self._store.untold()
+        } | {
+            (grant.tenant, grant.channel): partial(self._remind_of, grant)
+            for grant in self._store.ending(now + REMIND_BEFORE_S, now - REMIND_AFTER_S)
+            if self._accounts.can_be_connected(grant.tenant, grant.channel)
+        }
+        return [
+            (about, mail)
+            for about, mail in mails.items()
+            if self._mail_pauses.get(about, (0, 0))[1] <= now
+        ]
 
-    async def _tell_one(self, claim: Claim) -> None:
-        key = (claim.post.id, claim.channel)
-        connection = self._store.connection(claim.post.tenant)
+    async def _try_to_tell(
+        self, about: tuple[str, ...], mail: Callable[[], Awaitable[None]]
+    ) -> None:
         try:
-            if connection is not None:
-                await self._notifier.tell(claim, connection)
+            await mail()
         except Exception as error:
-            pause = min(2 * self._mail_pauses.get(key, (MAIL_PAUSE_S // 2, 0))[0], DAY_S)
-            self._mail_pauses[key] = (pause, self._now() + pause)
+            pause = min(2 * self._mail_pauses.get(about, (MAIL_PAUSE_S // 2, 0))[0], DAY_S)
+            self._mail_pauses[about] = (pause, self._now() + pause)
+            names = zip(("tenant", "channel", "post"), about, strict=False)
             # The type alone: what smtplib says can hold the address.
             logger.warning(
-                "No mail went out about tenant=%s post=%s: %s",
-                claim.post.tenant,
-                claim.post.id,
+                "No mail went out about %s: %s",
+                " ".join(f"{name}={value}" for name, value in names),
                 type(error).__name__,
             )
-            return
-        self._mail_pauses.pop(key, None)
+        else:
+            self._mail_pauses.pop(about, None)
+
+    async def _tell_of(self, claim: Claim) -> None:
+        connection = self._store.contact(claim.post.tenant, claim.channel)
+        if connection is not None:
+            await self._notifier.tell(claim, connection)
         self._store.update_target(claim, self._now(), notified_at=self._now())
 
+    async def _remind_of(self, grant: Grant) -> None:
+        """Tells who connected an account that its owner has to agree again, with a link for it."""
+        link = self._store.new_link(grant.tenant, grant.channel, grant.notify, self._now())
+        await self._notifier.remind(grant, link)
+        self._store.reminded(grant, self._now())
 
-def _content(post: Post) -> meta.Content:
-    if post.video is None:
-        images = tuple(meta.Image(medium.url, medium.alt_text) for medium in post.media)
-        shown = {"images": images}
-    else:
+
+def _content(post: Post) -> Content:
+    if post.video is not None:
         cover_url = "" if post.cover is None else post.cover.url
-        shown = {"video": meta.Video(post.video.url, cover_url)}
-    return meta.Content(
+        shown = {"video": Video(post.video.url, cover_url, post.video.seconds)}
+    elif post.document is not None:
+        shown = {"document_url": post.document.url}
+    else:
+        images = (Image(medium.url, medium.alt_text, medium.jpeg_url) for medium in post.media)
+        shown = {"images": tuple(images)}
+    return Content(
         text=post.text,
         **shown,
         ai_generated=post.ai_generated,
         collaborators=post.collaborators,
         place_id=post.place_id,
+        tiktok=post.tiktok,
+        youtube=post.youtube,
     )
