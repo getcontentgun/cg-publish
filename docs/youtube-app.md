@@ -32,7 +32,13 @@ called something else in the console.
 4. Under **[Audience](https://console.developers.google.com/auth/audience)**, click **Publish
    app**, so that the status is **In production**. In **Testing**, every consent ends after seven
    days, and only people who are entered there can agree.
-5. Under **Branding**, click **Verify Branding**. Google usually needs a few minutes for that. Then
+5. Confirm `contentgun.de` as a domain in the
+   [Search Console](https://search.google.com/search-console), with the account that made the
+   project. Google
+   [wants that](https://developers.google.com/identity/protocols/oauth2/production-readiness/brand-verification)
+   before it checks the branding, from an account that is an owner or editor of the project. It
+   takes a `TXT` record of `contentgun.de`, next to those that are there already.
+6. Under **Branding**, click **Verify Branding**. Google usually needs a few minutes for that. Then
    click **Publish branding**, within seven days. Without it, people see the domain in place of the
    name when they agree.
 
@@ -106,8 +112,7 @@ take several months, so apply for it in time. That goes in the **Verification Ce
 Auth platform, once the branding is published. Google wants:
 
 - **A website** at `contentgun.de` that says what ContentGun does, without a login, and links its
-  privacy policy. The domain has to be confirmed in the
-  [Search Console](https://search.google.com/search-console), by an owner of the project.
+  privacy policy.
 - **Terms** that say that whoever uses ContentGun with YouTube agrees to
   [YouTube's terms](https://www.youtube.com/t/terms), with that link.
 - **A privacy policy** that says that ContentGun uses the YouTube API Services, links
