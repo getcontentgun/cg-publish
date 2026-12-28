@@ -14,7 +14,7 @@ from pathlib import Path
 from app import channel as channels
 from app import meta
 from app.accounts import open_apps
-from app.channel import ChannelError
+from app.channel import ChannelError, Tokens
 from app.config import Settings, check, settings
 from app.crypto import SealError
 from app.store import CHANNELS, META, NAMES, Connection, Grant, Store, open_store
@@ -80,8 +80,8 @@ def _described(connection: Connection | Grant) -> list[str]:
     return parts
 
 
-def _posts(count: int) -> str:
-    return f"{count} scheduled post{'s' * (count != 1)}"
+def _count(number: int, what: str) -> str:
+    return f"{number} {what}{'s' * (number != 1)}"
 
 
 async def _read_page(config: Settings, page_id: str, token: str) -> meta.Page:
@@ -120,7 +120,8 @@ def connect(
         print(f"Note: publishing is off for {tenant.name} until the tenants file switches it on.")
     waiting = store.scheduled_posts(tenant.name, META)
     if waiting and (before is None or before.channels != connection.channels):
-        print(f"Note: {_posts(waiting)} of {tenant.name} will go to these accounts.")
+        posts = _count(waiting, "scheduled post")
+        print(f"Note: {posts} of {tenant.name} will go to these accounts.")
 
 
 def link(arguments: argparse.Namespace, config: Settings, tenants: Tenants, store: Store) -> None:
@@ -171,19 +172,31 @@ def disconnect(
         raise RuntimeError(f"Tenant {tenant!r} is not connected{to}.")
     waiting = store.scheduled_posts(tenant, ended)
     if waiting:
-        print(f"Note: {_posts(waiting)} of {tenant} will fail without a connection.")
+        posts = _count(waiting, "scheduled post")
+        print(f"Note: {posts} of {tenant} will fail without a connection.")
 
 
 def _withdraw(grant: Grant, config: Settings, store: Store) -> None:
     """Deletes an account that was connected in the browser, and ends the consent at its platform
-    as well, if that works out."""
-    name = NAMES[grant.channel]
-    try:
-        tokens, reason = store.tokens(grant.tenant, grant.channel), None
-    except SealError as error:
-        tokens, reason = None, str(error)
+    as well."""
+    tokens, reason = _tokens(grant, store)
     store.withdraw(grant.tenant, grant.channel)
-    print(f"Disconnected {name} of {grant.tenant} and deleted its tokens.")
+    print(f"Disconnected {NAMES[grant.channel]} of {grant.tenant} and deleted its tokens.")
+    _end_consent(grant, tokens, reason, config)
+
+
+def _tokens(grant: Grant, store: Store) -> tuple[Tokens | None, str | None]:
+    """The tokens of an account, or why they cannot be read."""
+    try:
+        return store.tokens(grant.tenant, grant.channel), None
+    except SealError as error:
+        return None, str(error)
+
+
+def _end_consent(grant: Grant, tokens: Tokens | None, reason: str | None, config: Settings) -> None:
+    """Ends the consent at a platform with the tokens that were deleted here, or says why it is
+    still there."""
+    name = NAMES[grant.channel]
 
     async def revoke() -> None:
         async with channels.new_client() as client:
@@ -198,6 +211,41 @@ def _withdraw(grant: Grant, config: Settings, store: Store) -> None:
             reason = error.message
     if reason is not None:
         print(f"Note: the consent at {name} is still there, its owner can end it. {reason}")
+
+
+def delete(arguments: argparse.Namespace, config: Settings, tenants: Tenants, store: Store) -> None:
+    tenant = arguments.tenant
+    rows = store.rows_of(tenant)
+    if not any(rows.values()):
+        raise RuntimeError(f"Nothing is stored about {tenant!r}.")
+    print(f"This deletes everything that is stored about {tenant}:")
+    for connection in store.connections(tenant):
+        print(f"- {'; '.join(_described(connection))}")
+    if rows["posts"]:
+        waiting = store.scheduled_posts(tenant)
+        lost = f", {waiting} of them scheduled, which will not go out" if waiting else ""
+        print(f"- {_count(rows['posts'], 'post')}{lost}")
+    if rows["feeds"]:
+        print("- the URL of its calendar")
+    if rows["links"]:
+        print(f"- {_count(rows['links'], 'link')} to connect an account")
+    print("What is out on the platforms stays there.")
+    print(f"Type {tenant} to delete it: ", end="", flush=True)
+    if sys.stdin.readline().strip() != tenant:
+        raise RuntimeError("That is not its name, so nothing was deleted.")
+
+    grants = [(grant, *_tokens(grant, store)) for grant in store.grants(tenant)]
+    store.delete_tenant(tenant)
+    print(f"Deleted everything about {tenant}.")
+    for grant, tokens, reason in grants:
+        _end_consent(grant, tokens, reason, config)
+    if tenants.find(tenant) is not None:
+        print(f"Note: {tenant} is still in the tenants file.")
+    print(
+        "Note: older backups still have all of it, and contentgun-assets keeps the files of its "
+        "posts until they expire."
+    )
+    store.compact()
 
 
 def feed_url(
@@ -253,6 +301,15 @@ def _parser() -> argparse.ArgumentParser:
         help="this one alone; meta is Instagram and Facebook",
     )
     command.set_defaults(run=disconnect)
+
+    command = commands.add_parser("delete", help="delete everything about a tenant")
+    command.description = (
+        "Shows what is stored about a tenant, asks for its name, and deletes all of it: accounts "
+        "and their tokens, posts, the calendar URL and open links. What is out on the platforms "
+        "stays there."
+    )
+    command.add_argument("tenant")
+    command.set_defaults(run=delete)
 
     command = commands.add_parser("feed-url", help="print the secret calendar URL of a tenant")
     command.add_argument("tenant")

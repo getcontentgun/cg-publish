@@ -38,7 +38,7 @@ more is a decision to discuss first.
 | `app/insights.py` | The numbers of a post on every channel it is out on |
 | `app/notify.py` | The mails: about a post that did not work out, or not in full, and about a consent that ends |
 | `app/feed.py` | The calendar, written by hand after RFC 5545 |
-| `app/admin.py` | The commands `connect`, `link`, `list`, `disconnect`, `feed-url`, `backup` |
+| `app/admin.py` | The commands `connect`, `link`, `list`, `disconnect`, `delete`, `feed-url`, `backup` |
 | `app/routers/` | The routes and the shape of their answers; `connect.py` has the pages on which an account is connected |
 | `app/concurrency.py`, `app/times.py` | A few at a time, in order; times of requests, answers and people |
 | `app/errors.py`, `app/logs.py`, `app/request_id.py` | Copied from `contentgun-assets`, same envelope and log fields |
@@ -61,7 +61,7 @@ more is a decision to discuss first.
 - **A slide on Instagram takes its image and its alt text, nothing else.** Caption, AI label, collaborators and place go on the container of the carousel; Meta supports none of them on a slide.
 - **One service per database.** A second one would take what the first is publishing for the leftovers of a crash, and publish it again. `Store.hold()` locks `publish.lock` for that reason. Never `--workers`, never two containers on one volume.
 - **Facebook wants the token of the page.** With the System User Token it refuses unpublished photos, and a carousel is made of those: "(#200) Unpublished posts must be posted to a page as the page itself". `as_page()` fetches the token of the page before every post, and it is never stored.
-- **TikTok, YouTube and LinkedIn have not been tried yet.** Their modules, and the fakes of their tests, follow the docs of December 2026. There is no script like the one for Meta: the first real posts show what is wrong. Open is above all whether LinkedIn takes requests to `/rest` from an app with "Share on LinkedIn" alone, because the docs of that product name an older address.
+- **TikTok has not been tried yet, and YouTube and LinkedIn only with a video.** Their modules, and the fakes of their tests, follow the docs of December 2026. There is no script like the one for Meta: the first real posts show what is wrong. A video with its cover went out on YouTube and on LinkedIn on 2026-12-28. So LinkedIn takes requests to `/rest` from an app with "Share on LinkedIn" alone, although the docs of that product name an older address.
 - **TikTok has two ways to publish, and most of what is written about it means the other one.** This service uses the Accounts API at `business-api.tiktok.com`, not the Content Posting API of developers.tiktok.com, whose audit turns down tools for own accounts. Names, codes and limits differ.
 - **A video on TikTok is public, always.** The Accounts API has a privacy for images only, so `posts.py` refuses any other for a video.
 - **TikTok takes images as JPEG or WebP only.** So `contentgun-assets` is asked with `"jpeg": true` for a second copy, whose URL is `jpeg_url` of the medium. Only then: a version that does not know the field, such as 0.9.0, refuses the whole request, and the post is refused with a sentence that says so. As the cover of a video, TikTok takes the PNG.
@@ -87,8 +87,10 @@ more is a decision to discuss first.
 - **The URL that `assets` returns is opaque.** Only the URL that comes in is checked, against `/o/<tenant>/`. What `POST /v1/files/keep` answers goes to the platform as it is, so that `assets` can move or convert the copies without a change here.
 - **The service and the admin commands share the database file.** That works in WAL mode on a local volume, not on a network file system. Every call of `Store` is synchronous, so on the event loop nothing comes between a check and a write; keep an `await` out of there. Where one has to be, as in `Posts.change()`, `replace_post()` compares with what was read before.
 - **Copying the database file is no backup.** The latest commits are in the `-wal` file next to it. `python -m app.admin backup <file>` writes one complete file while the service runs.
+- **What is deleted can still be read in the files of the database.** SQLite marks its space as free, and the `-wal` file has copies. So `delete` ends with `Store.compact()`, which writes the database anew and empties that file. A new table that names a tenant goes into `OF_A_TENANT`, or `delete` leaves it out.
 - **A released migration is never edited.** A change of the schema is a new entry in `MIGRATIONS`; `PRAGMA user_version` counts them.
 - **Log lines are counted.** `bin/usage` in `contentgun-infra` goes by how a line starts and by its level. `Published tenant=` is reserved for the one line per published post and channel. A failure is a WARNING line with `tenant=`, `Not published` for a post, `Not added` for its label or comment and `Not connected` for an account; retries are INFO, so they do not count as errors.
+- **`bin/backup` in `contentgun-infra` reads the copy itself.** It counts `connections.tenant`, `grants.tenant`, `posts`, and `targets.post_id` where `targets.status` is `scheduled`. If a migration renames one of them, that script fails and keeps no copy, so it has to change first.
 - **Never log a token, `TOKEN_KEY`, the secret of an app, the code or the `state` of a consent, the text of a post, a comment or an alt text, a mail address, a calendar URL or a media URL.** `app/channel.py` raises the logger of httpx to WARNING, and the scheduler names only the type of an error of smtplib, because its text can hold the address.
 - **The addresses under `/connect` are secrets.** Whoever has the secret of a link can connect an account of their own to the tenant, and on the way back the code of the platform is in the address as well. So no access log, no referrer, and neither of them in a log line. The address on the way back ends with a slash, because TikTok wants it to. `/connect/<channel>` without one has a route as well, or Starlette would redirect there with the code in the address.
 - **TikTok and LinkedIn can skip their page for somebody who has agreed before.** Whoever is logged in there is connected at once, and that can be the wrong account. `disable_auto_auth` prevents it at TikTok. LinkedIn has nothing like that, so the last page names the account.
@@ -102,7 +104,7 @@ more is a decision to discuss first.
 - Error envelope `{"ok": false, "error": "A full sentence."}`, error strings end with a period.
 - Versioned paths `/v1/<resource>`; `/health`, the calendar feed and `/connect` stay unversioned.
 - Bearer only; a key in a query parameter is never accepted.
-- SQL stays portable, so that a move to Postgres is no rewrite: nothing that only SQLite has, besides the pragmas, `BEGIN IMMEDIATE` and the backup. Times are Unix seconds, ids are text.
+- SQL stays portable, so that a move to Postgres is no rewrite: nothing that only SQLite has, besides the pragmas, `BEGIN IMMEDIATE`, the backup and `compact()`. Times are Unix seconds, ids are text.
 - Dependencies are pinned with `==` in `requirements.txt`; dev-only tools live in `requirements-dev.txt`. The pins follow `contentgun-assets`.
 - Changing an endpoint means updating `docs/README.md`; a setting goes into `README.md` and `.env.example`.
 - Commits follow Conventional Commits (`feat:`, `fix:`, `chore:`).

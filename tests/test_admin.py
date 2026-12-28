@@ -6,7 +6,7 @@ import pytest
 
 from app import admin
 from app.crypto import Vault
-from app.store import LINK_S, Store
+from app.store import LINK_S, Store, Target
 from tests.conftest import (
     APPS,
     NOW,
@@ -265,6 +265,74 @@ def test_disconnect_works_without_an_app(run, config, store, platforms):
     code, out, _ = run("disconnect", "acme", "tiktok")
     assert (code, store.grants("acme"), platforms.tiktok.calls) == (0, [], [])
     assert "This service has no app at TikTok any more." in out
+
+
+def test_delete_shows_what_there_is_and_deletes_all_of_it(run_with_apps, config, store, platforms):
+    store.connect(connection_of("acme"), TOKEN)
+    agree(config, "youtube")
+    agree(config, "linkedin")
+    store.new_link("acme", "tiktok", "team@acme.example", NOW)
+    store.feed_token("acme")
+    store.add_post(post_of("po_1"), NOW)
+    published = Target("youtube", "published")
+    store.add_post(post_of("po_2", channels=["youtube"], targets=(published,)), NOW)
+    store.add_post(post_of("po_3", tenant="studio"), NOW)
+
+    code, out, err = run_with_apps("delete", "acme", stdin="acme\n")
+    assert (code, err) == (0, "")
+    assert out == (
+        "This deletes everything that is stored about acme:\n"
+        f"- Instagram acme ({INSTAGRAM_ID}), Facebook Acme GmbH ({PAGE_ID}); "
+        "notifies team@acme.example; connected 2025-12-23\n"
+        f"- YouTube Acme Films ({CHANNEL_ID}); notifies team@acme.example; connected 2026-12-24\n"
+        f"- LinkedIn Ada Acme ({MEMBER_ID}); notifies team@acme.example; connected 2026-12-24; "
+        "lasts until 2027-02-22\n"
+        "- 2 posts, 1 of them scheduled, which will not go out\n"
+        "- the URL of its calendar\n"
+        "- 1 link to connect an account\n"
+        "What is out on the platforms stays there.\n"
+        "Type acme to delete it: Deleted everything about acme.\n"
+        "Note: the consent at LinkedIn is still there, its owner can end it. LinkedIn lets members "
+        "do that in the settings of their account only.\n"
+        "Note: acme is still in the tenants file.\n"
+        "Note: older backups still have all of it, and contentgun-assets keeps the files of its "
+        "posts until they expire.\n"
+    )
+    assert not any(store.rows_of("acme").values())
+    assert store.rows_of("studio")["posts"] == 1
+    assert platforms.youtube.bodies("revoke") == [{"token": "refresh-token-of-the-test-suite"}]
+    assert run_with_apps("delete", "acme") == (
+        1,
+        "",
+        "admin: Nothing is stored about 'acme'.\n",
+    )
+
+
+@pytest.mark.parametrize("typed", ["", "\n", "yes\n", "Acme\n"])
+def test_delete_wants_the_name_of_the_tenant(run, config, store, platforms, typed):
+    agree(config, "youtube")
+    code, _, err = run("delete", "acme", stdin=typed)
+    assert (code, err) == (1, "admin: That is not its name, so nothing was deleted.\n")
+    assert [grant.channel for grant in store.grants("acme")] == ["youtube"]
+    assert platforms.youtube.calls == []
+
+
+def test_delete_ends_no_consent_while_a_post_is_on_its_way(run_with_apps, config, store, platforms):
+    agree(config, "youtube")
+    publishing = Target("youtube", "publishing")
+    store.add_post(post_of("po_1", channels=["youtube"], targets=(publishing,)), NOW)
+    code, out, err = run_with_apps("delete", "acme", stdin="acme\n")
+    assert (code, "Deleted" in out) == (1, False)
+    assert err.startswith("admin: A post of acme is being published, so nothing was deleted.")
+    assert (len(store.grants("acme")), platforms.youtube.calls) == (1, [])
+
+
+def test_delete_works_after_the_tenant_has_left_the_tenants_file(run, store):
+    store.connect(connection_of("gone"), TOKEN)
+    code, out, _ = run("delete", "gone", stdin="gone\n")
+    assert (code, store.connected()) == (0, [])
+    assert "Deleted everything about gone." in out
+    assert "tenants file" not in out
 
 
 def test_feed_url_prints_the_same_url_until_it_is_rotated(run):

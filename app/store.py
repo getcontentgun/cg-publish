@@ -57,6 +57,9 @@ PARTS = (LABEL, COVER, COMMENT)
 # The cover of a video lies in post_media as well, in front of the media, which start at 1.
 COVER_POSITION = 0
 
+# Every table that names a tenant. The others belong to a post and go with it.
+OF_A_TENANT = ("connections", "grants", "links", "feeds", "posts")
+
 # One entry per version of the schema. An entry that was released stays as it is; a change is a
 # new entry.
 MIGRATIONS: tuple[tuple[str, ...], ...] = (
@@ -841,6 +844,47 @@ class Store:
                 (*values.values(), claim.post.id, claim.channel),
             )
             self._db.execute("UPDATE posts SET updated_at = ? WHERE id = ?", (now, claim.post.id))
+
+    def rows_of(self, tenant: str) -> dict[str, int]:
+        """How much is stored about a tenant, by table."""
+        return {
+            table: self._db.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE tenant = ?", (tenant,)
+            ).fetchone()[0]
+            for table in OF_A_TENANT
+        }
+
+    def delete_tenant(self, tenant: str) -> None:
+        """Deletes everything about a tenant, unless one of its posts is on its way: the scheduler
+        still has to store what becomes of that one."""
+        with self._transaction():
+            if self._claims(
+                """posts.tenant = ? AND 'publishing' IN (
+                    targets.status, targets.label_status, targets.cover_status,
+                    targets.comment_status
+                )""",
+                tenant,
+            ):
+                raise RuntimeError(
+                    f"A post of {tenant} is being published, so nothing was deleted. Try again "
+                    "once it is out. A video can take half an hour."
+                )
+            for table in OF_A_TENANT:
+                self._db.execute(f"DELETE FROM {table} WHERE tenant = ?", (tenant,))
+
+    def compact(self) -> None:
+        """Writes the files of the database anew. Until then, what was deleted can be read in
+        them."""
+        try:
+            self._db.execute("VACUUM")
+            busy = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+            if busy:
+                raise sqlite3.OperationalError("database is locked")
+        except sqlite3.Error as exc:
+            raise RuntimeError(
+                f"{self.path}: What was deleted can still be read in the files of the database: "
+                f"{exc}."
+            ) from None
 
     def backup(self, target: Path) -> None:
         """Copies the database into a file of its own while the service writes to it. An older

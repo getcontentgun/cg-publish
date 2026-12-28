@@ -122,11 +122,19 @@ They work while the service runs:
 | `link <tenant> <channel> --notify <mail>` | Prints the link that connects an account on `tiktok`, `youtube` or `linkedin` |
 | `list` | Shows the tenants that are connected or switched on |
 | `disconnect <tenant> [<channel>]` | Deletes the connections of a tenant and their tokens, or only one: `meta`, `tiktok`, `youtube` or `linkedin` |
+| `delete <tenant>` | Deletes everything that is stored about a tenant, after it has shown what that is and asked for the name |
 | `feed-url <tenant> [--rotate]` | Prints the secret URL of the calendar feed; `--rotate` replaces it |
 | `backup <file>` | Copies the database into one file, which replaces an older copy |
 
 In the container they run as `docker compose exec publish python -m app.admin <command>`. Leave out
 `-T`: without a terminal, `connect` takes the token from stdin, and what is typed there shows.
+
+`delete` is for a customer who leaves, or who wants their data deleted: the accounts and their
+tokens, the posts, the calendar URL and open links. What is out on the platforms stays there. While
+a post is being published, it refuses and deletes nothing. The rest is done by hand: take the tenant
+out of the tenants file, delete the older backups, and revoke the token of Meta in the settings of
+the business portfolio. `contentgun-assets` keeps the images and videos of the posts until they
+expire.
 
 `TOKEN_KEY` seals the tokens and is not in the database. Keep a copy of it, apart from the backups:
 with another key the service does not start, and every tenant has to be connected again. In a

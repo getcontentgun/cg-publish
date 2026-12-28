@@ -7,7 +7,16 @@ import pytest
 from app import store as store_module
 from app.channel import SignIn, TikTokOptions, Tokens, YouTubeOptions
 from app.crypto import SealError, Vault
-from app.store import LINK_S, MIGRATIONS, Channel, Medium, Store, Target
+from app.store import (
+    LINK_S,
+    MIGRATIONS,
+    OF_A_TENANT,
+    Channel,
+    Claim,
+    Medium,
+    Store,
+    Target,
+)
 from tests.conftest import COVER, DAY, HOUR, KEPT, NOW, TOKEN_KEY, VIDEO, connection_of, post_of
 from tests.fake_graph import INSTAGRAM_ID, PAGE_ID, TOKEN
 
@@ -470,6 +479,77 @@ def test_a_feed_token_stays_until_it_is_rotated(store):
     rotated = store.feed_token("acme", rotate=True)
     assert rotated != first
     assert store.feed_token("acme") == rotated
+
+
+def everything_about(store, tenant):
+    store.connect(connection_of(tenant, page_name=tenant, notify=f"team@{tenant}.example"), TOKEN)
+    grant(store, "youtube", tenant=tenant)
+    store.new_link(tenant, "tiktok", f"team@{tenant}.example", NOW)
+    store.feed_token(tenant)
+    store.add_post(post_of(f"po_{tenant}", tenant=tenant, text=f"Only for {tenant}"), NOW)
+
+
+def test_a_deleted_tenant_is_gone_from_the_files_as_well(store, path):
+    def files_with(text):
+        return [file.name for file in path.parent.iterdir() if text in file.read_bytes()]
+
+    everything_about(store, "leaving")
+    everything_about(store, "staying")
+    service = Store(path, Vault(TOKEN_KEY))
+    kept = service.posts("staying")
+    assert set(store.rows_of("leaving").values()) == {1}
+
+    store.delete_tenant("leaving")
+    assert files_with(b"Only for leaving")
+    store.compact()
+    assert files_with(b"leaving") == []
+    assert files_with(b"Only for staying") == [path.name]
+    assert set(service.rows_of("leaving").values()) == {0}
+    assert set(service.rows_of("staying").values()) == {1}
+    assert (service.posts("staying"), service.token("staying")) == (kept, TOKEN)
+    service.close()
+
+
+def test_no_table_about_a_tenant_is_forgotten(store, path):
+    db = sqlite3.connect(path)
+    tables = [name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    columns = {
+        table: [row[1] for row in db.execute(f"PRAGMA table_info({table})")] for table in tables
+    }
+    db.close()
+    assert {table for table in tables if "tenant" in columns[table]} == set(OF_A_TENANT)
+    assert {table for table in tables if "post_id" in columns[table]} == set(tables) - set(
+        OF_A_TENANT
+    )
+
+
+@pytest.mark.parametrize("column", ["status", "label_status", "cover_status", "comment_status"])
+def test_a_tenant_stays_while_one_of_its_posts_is_on_its_way(store, column):
+    everything_about(store, "acme")
+    claim = Claim(store.post("acme", "po_acme"), "facebook")
+    store.update_target(claim, NOW, **({"status": "published"} | {column: "publishing"}))
+    with pytest.raises(RuntimeError, match="A post of acme is being published, so nothing was"):
+        store.delete_tenant("acme")
+    assert set(store.rows_of("acme").values()) == {1}
+    store.delete_tenant("studio")
+    store.update_target(claim, NOW, **{column: "failed"})
+    store.delete_tenant("acme")
+    assert set(store.rows_of("acme").values()) == {0}
+
+
+def test_it_is_said_when_the_files_could_not_be_written_anew(path, monkeypatch):
+    monkeypatch.setattr(store_module, "BUSY_TIMEOUT_S", 0.05)
+    opened = Store(path, Vault(TOKEN_KEY))
+    add_post(opened, "po_1", "acme", facebook="scheduled")
+    reader = sqlite3.connect(path, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM posts").fetchall()
+    opened.delete_tenant("acme")
+    with pytest.raises(RuntimeError, match="can still be read in the files of the database"):
+        opened.compact()
+    reader.close()
+    opened.compact()
+    opened.close()
 
 
 def test_a_backup_is_one_file_that_opens_on_its_own(store, tmp_path):
