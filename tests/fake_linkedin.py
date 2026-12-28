@@ -20,7 +20,7 @@ KINDS = {
     r"POST api\.linkedin\.com/rest/videos\?action=finalizeUpload": "finalize",
     r"GET api\.linkedin\.com/rest/videos/.+": "video",
     r"POST api\.linkedin\.com/rest/posts": "post",
-    r"POST api\.linkedin\.com/rest/socialActions/.+/comments": "comment",
+    r"POST api\.linkedin\.com/v2/socialActions/.+/comments": "comment",
 }
 
 

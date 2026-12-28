@@ -73,6 +73,10 @@ it was given to.
   has no way to end it from there.
 - A person has 150 requests a day, counted from midnight UTC. A post with an image takes three or
   four, one with a video more, since the service asks until LinkedIn is done with it.
+- The first comment goes through an older address of LinkedIn's API. The current one wants the
+  permission `w_member_social_feed` for it, which comes with the Community Management API only.
+  LinkedIn can switch the older one off without notice. Then a post still goes out, and a mail
+  says that its comment did not.
 
 ## The version of the API
 

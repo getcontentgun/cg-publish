@@ -38,6 +38,7 @@ CONSENT_URL = "https://www.linkedin.com/oauth/v2/authorization"
 TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
 MEMBER_URL = "https://api.linkedin.com/v2/userinfo"
 API_URL = "https://api.linkedin.com/rest"
+COMMENTS_URL = "https://api.linkedin.com/v2/socialActions"
 WEB_URL = "https://www.linkedin.com/feed/update"
 SCOPES = ("openid", "profile", "w_member_social")
 TIMEOUT_S = 30.0
@@ -218,13 +219,15 @@ class LinkedIn:
         return f"{WEB_URL}/{published_id}/"
 
     async def comment(self, published_id: str, text: str) -> None:
-        """Comments on a post as its author. Right after it went out, LinkedIn can refuse that
-        because it does not know the post yet. That refusal alone is worth another try."""
-        path = f"socialActions/{quote(published_id, safe='')}/comments"
+        """Comments on a post as its author, at LinkedIn's older address without a version. The one
+        under /rest wants a permission that LinkedIn gives only after a review. Right after the post
+        went out, LinkedIn can refuse the comment because it does not know the post yet. That
+        refusal alone is worth another try."""
+        address = f"{COMMENTS_URL}/{quote(published_id, safe='')}/comments"
         comment = {"actor": self._author, "object": published_id, "message": {"text": text}}
         for delay in (*COMMENT_DELAYS_S, None):
             try:
-                await self._send("POST", path, json=comment, timeout_s=PUBLISH_TIMEOUT_S)
+                await self._request("POST", address, json=comment, timeout_s=PUBLISH_TIMEOUT_S)
                 return
             except LinkedInError as error:
                 if delay is None or error.unclear or POST_UNKNOWN not in error.message:
@@ -336,13 +339,24 @@ class LinkedIn:
         )
 
     async def _send(self, method: str, path: str, **content: Any) -> httpx.Response:
-        headers = {
+        version = {"Linkedin-Version": self._version}
+        return await self._request(method, f"{API_URL}/{path}", version, **content)
+
+    async def _request(
+        self, method: str, address: str, headers: dict[str, str] | None = None, **content: Any
+    ) -> httpx.Response:
+        given = {
             "Authorization": f"Bearer {self._token}",
-            "Linkedin-Version": self._version,
             "X-Restli-Protocol-Version": "2.0.0",
         }
-        address = f"{API_URL}/{path}"
-        return await _ask(self._client, method, address, self._token, headers=headers, **content)
+        return await _ask(
+            self._client,
+            method,
+            address,
+            self._token,
+            headers=given | (headers or {}),
+            **content,
+        )
 
     async def _repeat(self, attempt: Callable[[], Awaitable[Result]]) -> Result:
         return await repeat(attempt, RETRY_DELAYS_S, self._sleep)

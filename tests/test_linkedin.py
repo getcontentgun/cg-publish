@@ -294,12 +294,18 @@ async def test_a_comment_waits_until_linkedin_knows_the_post(account, fake):
     fake.answer("comment", NOT_KNOWN_YET, NOT_KNOWN_YET)
     await account.comment(POST, "Read more (now) #here")
     assert fake.slept == [5.0, 15.0]
-    assert fake.calls[-1].path == (
-        "api.linkedin.com/rest/socialActions/urn%3Ali%3Ashare%3A1/comments"
-    )
     # A comment is plain text, unlike the text of a post.
     comment = {"actor": MEMBER, "object": POST, "message": {"text": "Read more (now) #here"}}
     assert fake.calls[-1].body == comment
+
+
+async def test_a_comment_goes_to_the_address_without_a_version(account, fake):
+    await account.comment(POST, "Read more")
+    (call,) = fake.calls
+    assert call.path == "api.linkedin.com/v2/socialActions/urn%3Ali%3Ashare%3A1/comments"
+    assert "linkedin-version" not in call.request.headers
+    assert call.request.headers["x-restli-protocol-version"] == "2.0.0"
+    assert call.request.headers["authorization"] == f"Bearer {TOKEN}"
 
 
 @pytest.mark.parametrize(
