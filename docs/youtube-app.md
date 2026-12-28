@@ -8,14 +8,15 @@ stay private; YouTube [ended that](https://developers.google.com/youtube/v3/revi
 November 2, 2026. Google checks the app later, when it is to lose a warning page and the limit of
 100 people: see [Google's check](#googles-check).
 
-This guide follows Google's docs of December 2026. Nobody has gone through it yet, so a label can be
-called something else in the console.
+This guide follows Google's docs of December 2026, and the project was made with it on December 28,
+2026. The console speaks the language of the account, so its labels can read differently.
 
 ## 1. Make the project
 
 1. Log in with an account that belongs to the company, and
    [create a project](https://console.cloud.google.com/projectcreate) named `contentgun`.
-2. Enable two APIs in it: the
+2. Select it at the top of the console. Every link below opens the project that is selected there.
+3. Enable two APIs in it: the
    [YouTube Data API v3](https://console.cloud.google.com/apis/library/youtube.googleapis.com) and
    the
    [YouTube Analytics API](https://console.cloud.google.com/apis/library/youtubeanalytics.googleapis.com).
@@ -24,28 +25,37 @@ called something else in the console.
 
 1. Open **Google Auth platform >
    [Branding](https://console.developers.google.com/auth/branding)** and click **Get Started**.
-2. Enter `ContentGun` as the name of the app and an address for support, select **External** as the
-   audience, enter an address at which Google can reach the company, and create it.
-3. Back under **Branding**, add `contentgun.de` to the authorized domains, and enter the addresses
-   of the website, of its privacy policy and of its terms. Google requires all three. What the last
-   two have to say is [below](#googles-check).
+2. Enter `ContentGun` as the name of the app and select an address for support. Google offers the
+   address of the account and the Google Groups that it manages, and whoever connects a channel sees
+   it. Select **External** as the audience, enter an address at which Google can reach the company,
+   and create it.
+3. Back under **Branding**, add `contentgun.de` to the authorized domains. Then enter the addresses
+   of the website, of its privacy policy and of its terms, and save. Google requires all three. What
+   the last two have to say is [below](#googles-check).
+
+   ```
+   https://contentgun.de/
+   https://contentgun.de/datenschutz/
+   https://contentgun.de/nutzungsbedingungen/
+   ```
 4. Under **[Audience](https://console.developers.google.com/auth/audience)**, click **Publish
    app**, so that the status is **In production**. In **Testing**, every consent ends after seven
-   days, and only people who are entered there can agree.
+   days, and only people who are entered there can agree. Once the app is published, the console
+   says that it has to be verified. That stops nothing: it means the name, which is
+   [step 5](#5-have-the-name-checked), and [Google's check](#googles-check) of the permissions,
+   which can wait.
 5. Confirm `contentgun.de` as a domain in the
    [Search Console](https://search.google.com/search-console), with the account that made the
    project. Google
    [wants that](https://developers.google.com/identity/protocols/oauth2/production-readiness/brand-verification)
-   before it checks the branding, from an account that is an owner or editor of the project. It
-   takes a `TXT` record of `contentgun.de`, next to those that are there already.
-6. Under **Branding**, click **Verify Branding**. Google usually needs a few minutes for that. Then
-   click **Publish branding**, within seven days. Without it, people see the domain in place of the
-   name when they agree.
+   before it checks the name, from an account that is an owner or editor of the project. It takes a
+   `TXT` record of `contentgun.de`, next to those that are there already.
 
 ## 3. Add the permissions
 
 Under **[Data Access](https://console.developers.google.com/auth/scopes)**, click **Add or remove
-scopes**, select these two or enter them by hand, and save:
+scopes**, enter these two under **Manually add scopes** and add them to the table. Then click
+**Update**, and **Save** on the page behind it:
 
 | Scope | For |
 |---|---|
@@ -72,7 +82,17 @@ the check.
 
 It can take from five minutes to a few hours until Google knows the address.
 
-## 5. Give the service its key
+## 5. Have the name checked
+
+Until then, people see the domain in place of the name when they agree. Do it after everything
+above, because nothing under **Branding** can be changed while Google checks it.
+
+1. Under **[Branding](https://console.developers.google.com/auth/branding)**, click **Verify
+   Branding**. The button is there only for an app that is **External** and **In production**, and
+   once everything is saved. Google usually needs a few minutes.
+2. Click **Publish branding**, within seven days.
+
+## 6. Give the service its key
 
 In the settings of the service, in production in `publish.env`:
 
@@ -103,6 +123,22 @@ client that it was given to.
   client that nobody has used for six months, and writes 30 days before.
 - YouTube can cut off a project that has not been used for 90 days.
 
+## YouTube's rules for stored data
+
+YouTube's [policies](https://developers.google.com/youtube/terms/developer-policies) hold from the
+first connected channel on. Of what the service stores, they mean the name and the id of a channel
+and the ids of its videos:
+
+- After 30 days it has to be read anew or deleted.
+- When the owner has ended the consent at Google, it has to be deleted within 30 days, and the
+  service has to look regularly whether that is so.
+- When the owner asks for it, or has ended the consent here, it has to be deleted within seven days.
+
+The service does not do the first two by itself yet. Until it does, connect each channel once a
+month with a new link, which reads its name anew. `python -m app.admin disconnect <tenant> youtube`
+ends the consent at Google and deletes the channel, but not the ids of its videos.
+`python -m app.admin delete <tenant>` deletes everything about the tenant.
+
 ## Google's check
 
 Both permissions are ones that Google calls sensitive. Until it has checked the app, everybody who
@@ -126,9 +162,3 @@ Auth platform, once the branding is published. Google wants:
   build the shares into the numbers or remove it, here and in `SCOPES` of `app/youtube.py`.
 - **A video on YouTube** that shows the whole way: the link, Google's page with every permission and
   in English, the post, and the video on the channel.
-
-YouTube's [policies](https://developers.google.com/youtube/terms/developer-policies) also want two
-things that the service does not do by itself yet: it has to read anew what it stores about a
-channel, such as its name, at least every 30 days, and to delete it within 30 days after the owner
-has ended the consent at Google. Until then, `python -m app.admin disconnect <tenant> youtube`
-deletes it by hand, and ends the consent at Google as well.

@@ -7,8 +7,8 @@ approval by LinkedIn, so it works at once.
 It is for the profiles of people only. For the page of a company LinkedIn wants another app, with
 its Community Management API, and gives that to registered organizations after two reviews.
 
-This guide follows LinkedIn's docs of December 2026. Nobody has gone through it yet, so a label can
-be called something else there.
+This guide follows LinkedIn's docs of December 2026, and the app was made with it on December 27,
+2026. Since then a label can have got another name.
 
 ## 1. Create the app
 
