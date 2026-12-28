@@ -245,11 +245,12 @@ def delete(arguments: argparse.Namespace, config: Settings, tenants: Tenants, st
     print(f"Deleted everything about {tenant}.")
     for grant, tokens, reason in grants:
         _end_consent(grant, tokens, reason, config)
-    if tenants.find(tenant) is not None:
-        print(f"Note: {tenant} is still in the tenants file.")
     print(
-        "Note: older backups still have all of it, and contentgun-assets keeps the files of its "
-        "posts until they expire."
+        'Next, see "Deleting a tenant" in docs/server-setup.md of contentgun-infra:\n'
+        f"- bin/tenant remove {tenant} in contentgun-templates takes it out of the tenants file "
+        "and deletes its files\n"
+        "- bin/backup --delete-older in contentgun-infra deletes the older backups, which still "
+        "have all of it"
     )
     store.compact()
 

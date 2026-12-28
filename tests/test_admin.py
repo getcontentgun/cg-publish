@@ -306,9 +306,11 @@ def test_delete_shows_what_there_is_and_deletes_all_of_it(run_with_apps, config,
         "Type acme to delete it: Deleted everything about acme.\n"
         "Note: the consent at LinkedIn is still there, its owner can end it. LinkedIn lets members "
         "do that in the settings of their account only.\n"
-        "Note: acme is still in the tenants file.\n"
-        "Note: older backups still have all of it, and contentgun-assets keeps the files of its "
-        "posts until they expire.\n"
+        'Next, see "Deleting a tenant" in docs/server-setup.md of contentgun-infra:\n'
+        "- bin/tenant remove acme in contentgun-templates takes it out of the tenants file and "
+        "deletes its files\n"
+        "- bin/backup --delete-older in contentgun-infra deletes the older backups, which still "
+        "have all of it\n"
     )
     assert not any(store.rows_of("acme").values())
     assert store.rows_of("studio")["posts"] == 1
@@ -344,7 +346,6 @@ def test_delete_works_after_the_tenant_has_left_the_tenants_file(run, store):
     code, out, _ = run("delete", "gone", stdin="gone\n")
     assert (code, store.connected()) == (0, [])
     assert "Deleted everything about gone." in out
-    assert "tenants file" not in out
 
 
 def test_feed_url_prints_the_same_url_until_it_is_rotated(run):
