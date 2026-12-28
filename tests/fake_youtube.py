@@ -40,6 +40,8 @@ class FakeYouTube(FakePlatform):
             "https://www.googleapis.com/auth/youtube.force-ssl "
             "https://www.googleapis.com/auth/yt-analytics.readonly"
         )
+        # Whether the refresh token still counts.
+        self.consent = True
         self.channels: list[dict[str, Any]] = [
             {"id": CHANNEL_ID, "snippet": {"title": "Acme Films"}}
         ]
@@ -78,6 +80,7 @@ class FakeYouTube(FakePlatform):
 
     def _token(self, call: Call) -> httpx.Response:
         self._tokens += 1
+        self.consent = True
         first = call.kind == "token"
         body = {
             "access_token": f"ya29.{self._tokens}",
@@ -87,9 +90,13 @@ class FakeYouTube(FakePlatform):
         }
         return httpx.Response(200, json=body | ({"refresh_token": "1//refresh"} if first else {}))
 
-    _refresh = _token
+    def _refresh(self, call: Call) -> httpx.Response:
+        if not self.consent:
+            return httpx.Response(400, json={"error": "invalid_grant"})
+        return self._token(call)
 
     def _revoke(self, call: Call) -> httpx.Response:
+        self.consent = False
         return httpx.Response(200)
 
     def _channels(self, call: Call) -> httpx.Response:
@@ -122,15 +129,25 @@ class FakeYouTube(FakePlatform):
         return httpx.Response(200, json={"id": video_id, "kind": "youtube#video"})
 
     def _video(self, call: Call) -> httpx.Response:
-        if call.body["id"] not in self.videos:
-            return httpx.Response(200, json={"items": []})
-        if call.body["part"] == "statistics":
-            return httpx.Response(200, json={"items": [{"statistics": self.statistics}]})
+        wanted = call.body["id"].split(",")
+        assert len(wanted) <= 50
+        items = [
+            {"id": video_id} | self._told(call.body["part"])
+            for video_id in wanted
+            if video_id in self.videos
+        ]
+        return httpx.Response(200, json={"kind": "youtube#videoListResponse", "items": items})
+
+    def _told(self, parts: str) -> dict[str, Any]:
+        if parts == "id":
+            return {}
+        if parts == "statistics":
+            return {"statistics": self.statistics}
         state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
         status, _, reason = state.partition(" ")
         details = {"rejected": "rejectionReason", "failed": "failureReason"}
         told = {"uploadStatus": status} | ({details[status]: reason} if reason else {})
-        return httpx.Response(200, json={"items": [{"status": told}]})
+        return {"status": told}
 
     def _cover(self, call: Call) -> httpx.Response:
         return httpx.Response(200, json={"items": []})

@@ -216,6 +216,15 @@ def test_list_shows_every_account_and_how_long_it_lasts(run_with_apps, config, s
     )
 
 
+def test_list_shows_until_when_an_ended_consent_can_be_renewed(run_with_apps, config, store):
+    agree(config, "youtube", refresh_until=NOW)
+    store.update_grant(store.grants("acme")[0], ended_at=NOW)
+    assert run_with_apps("list")[1].splitlines()[0] == (
+        f"acme: YouTube Acme Films ({CHANNEL_ID}); notifies team@acme.example; connected "
+        "2026-12-24; its consent has ended, so it is deleted on 2026-12-31; publishing is on"
+    )
+
+
 def test_disconnect_ends_one_account_and_its_consent(run_with_apps, config, store, platforms):
     store.connect(connection_of("acme"), TOKEN)
     agree(config, "tiktok")
@@ -239,7 +248,10 @@ def test_disconnect_ends_one_account_and_its_consent(run_with_apps, config, stor
 
     code, out, _ = run_with_apps("disconnect", "acme")
     assert (code, store.connected()) == (0, [])
-    assert "Disconnected YouTube of acme" in out
+    assert (
+        "Disconnected YouTube of acme and deleted its tokens.\n"
+        "The service deletes the ids of its videos as well, so there are no more numbers.\n"
+    ) in out
     assert platforms.youtube.bodies("revoke") == [{"token": "refresh-token-of-the-test-suite"}]
 
 

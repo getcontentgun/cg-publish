@@ -146,10 +146,78 @@ def test_who_has_to_agree_again_is_named_until_they_were_told(store):
     assert ending(NOW + 365 * DAY) == [("acme", "linkedin"), ("studio", "tiktok")]
     assert ending(NOW + 365 * DAY, NOW - 1) == []
     (linkedin,) = store.grants("acme")[1:]
-    store.reminded(linkedin, NOW)
+    store.update_grant(linkedin, reminded_at=NOW)
     assert ending(NOW + 365 * DAY) == [("studio", "tiktok")]
     grant(store, "linkedin", Tokens("a", NOW + 60 * DAY))
     assert ending(NOW + 60 * DAY) == [("acme", "linkedin")]
+
+
+def test_an_account_is_checked_a_while_after_it_was_connected_or_checked(store):
+    grant(store, "youtube", Tokens("a", NOW, "r"))
+    grant(store, "youtube", Tokens("a", NOW, "r"), tenant="studio", at=NOW + HOUR)
+    grant(store, "tiktok")
+
+    def unchecked(before):
+        return [grant.tenant for grant in store.unchecked("youtube", before)]
+
+    assert [unchecked(NOW + moment) for moment in (-1, 0, HOUR)] == [
+        [],
+        ["acme"],
+        ["acme", "studio"],
+    ]
+    (acme,) = store.unchecked("youtube", NOW)
+    assert store.update_grant(acme, checked_at=NOW + DAY) is True
+    assert (unchecked(NOW + DAY - 1), unchecked(NOW + DAY)) == (["studio"], ["acme", "studio"])
+
+
+def test_an_account_whose_consent_has_ended_is_kept_for_a_week(store):
+    grant(store, "youtube", Tokens("a", NOW, "r"))
+    (connected,) = store.grants("acme")
+    assert (connected.ended_at, connected.kept_until, store.lapsed(NOW + 365 * DAY)) == (
+        None,
+        None,
+        [],
+    )
+    store.update_grant(connected, ended_at=NOW + DAY)
+    (ended,) = store.grants("acme")
+    assert (ended.ended_at, ended.kept_until) == (NOW + DAY, NOW + 8 * DAY)
+    assert store.ending(NOW, NOW) == [ended]
+    assert (store.lapsed(NOW + 8 * DAY - 1), store.lapsed(NOW + 8 * DAY)) == ([], [ended])
+
+
+def test_an_account_that_was_connected_again_is_left_alone(store):
+    grant(store, "youtube")
+    (before,) = store.grants("acme")
+    grant(store, "youtube", at=NOW + HOUR)
+    assert store.update_grant(before, ended_at=NOW + HOUR) is False
+    assert store.grants("acme")[0].ended_at is None
+
+
+def test_the_ids_of_a_platform_are_found_once_nothing_is_left_to_do(store):
+    states = {
+        "po_1": {"status": "published"},
+        "po_2": {"status": "failed"},
+        "po_3": {"status": "publishing"},
+        "po_4": {"status": "published", "comment_status": "publishing"},
+        "po_5": {"status": "published", "container_id": None},
+    }
+    for tenant in ("acme", "studio"):
+        for post_id, columns in states.items():
+            post = post_of(f"{tenant}_{post_id}", tenant=tenant, channels=["youtube", "tiktok"])
+            store.add_post(post, NOW)
+            for channel in ("youtube", "tiktok"):
+                store.update_target(Claim(post, channel), NOW, **{"container_id": "1"} | columns)
+    grant(store, "youtube", tenant="studio")
+
+    def ids(claims):
+        return [(claim.post.id, claim.channel) for claim in claims]
+
+    for tenant in ("acme", "studio"):
+        found = [(f"{tenant}_po_1", "youtube"), (f"{tenant}_po_2", "youtube")]
+        assert ids(store.identified(tenant, "youtube")) == found
+    assert ids(store.orphaned("youtube")) == [("acme_po_1", "youtube"), ("acme_po_2", "youtube")]
+    store.withdraw("studio", "youtube")
+    assert len(store.orphaned("youtube")) == 4
 
 
 def test_a_failed_post_is_told_to_the_one_who_connected_its_channel(store):
@@ -321,6 +389,20 @@ def test_a_post_of_the_third_version_has_no_settings_for_single_channels(path, m
     post = store.post("acme", "po_1")
     assert (post.tiktok, post.youtube, post.media[0].jpeg_url) == (None, None, "")
     assert (store.token("acme"), store.grants("acme")) == (TOKEN, [])
+    store.close()
+
+
+def test_an_account_of_the_fourth_version_was_never_checked(path, monkeypatch):
+    monkeypatch.setattr(store_module, "MIGRATIONS", MIGRATIONS[:4])
+    older = Store(path, Vault(TOKEN_KEY))
+    grant(older, "youtube")
+    older.close()
+    monkeypatch.undo()
+    store = Store(path, Vault(TOKEN_KEY))
+    (account,) = store.grants("acme")
+    assert (account.connected_at, account.ended_at) == (NOW, None)
+    assert store.unchecked("youtube", NOW) == [account]
+    assert store.tokens("acme", "youtube") == TOKENS
     store.close()
 
 

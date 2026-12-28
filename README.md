@@ -105,12 +105,18 @@ The consent does not last forever, and its owner can end it at the platform at a
 | Channel | How long the consent lasts |
 |---|---|
 | `tiktok` | A year |
-| `youtube` | As long as the service uses it at least every six months |
+| `youtube` | Until its owner ends it |
 | `linkedin` | 60 days |
 
 `list` shows the day, if the platform has named one. A week before it, the one given to `--notify`
 gets a mail with a new link, and an older link stops working with that. Once the consent has ended,
 the posts on that channel fail until the owner has agreed again.
+
+YouTube wants more than that: the service has to find out whether a consent still counts, and to
+delete what it has stored when it does not. So it asks once a day. When a consent has ended, a mail
+with a new link goes out as well. If nobody agrees again within seven days, the service deletes the
+channel and the ids and addresses of its videos. On YouTube nothing changes.
+[docs/youtube-app.md](docs/youtube-app.md#youtubes-rules-for-stored-data) has the details.
 
 ### The admin commands
 
@@ -121,7 +127,7 @@ They work while the service runs:
 | `connect <tenant> <page-id> --notify <mail>` | Connects a tenant to Meta, or replaces that connection |
 | `link <tenant> <channel> --notify <mail>` | Prints the link that connects an account on `tiktok`, `youtube` or `linkedin` |
 | `list` | Shows the tenants that are connected or switched on |
-| `disconnect <tenant> [<channel>]` | Deletes the connections of a tenant and their tokens, or only one: `meta`, `tiktok`, `youtube` or `linkedin` |
+| `disconnect <tenant> [<channel>]` | Deletes the connections of a tenant and their tokens, or only one: `meta`, `tiktok`, `youtube` or `linkedin`. With YouTube, the ids and addresses of the videos go as well. To connect a channel again, `link` is enough, and keeps them |
 | `delete <tenant>` | Deletes everything that is stored about a tenant, after it has shown what that is and asked for the name |
 | `feed-url <tenant> [--rotate]` | Prints the secret URL of the calendar feed; `--rotate` replaces it |
 | `backup <file>` | Copies the database into one file, which replaces an older copy |

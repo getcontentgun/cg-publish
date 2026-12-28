@@ -200,6 +200,31 @@ async def test_a_reminder_brings_the_link_to_agree_again(tmp_path, server):
         assert "  https://api.example/connect/linkedin/the-state" in part.splitlines()
 
 
+async def test_an_ended_consent_says_what_is_deleted_and_when(tmp_path, server):
+    grant = Grant("acme", "youtube", "1", "Acme Films", "team@acme.example", 1, None, WINTER)
+    link = Link("acme", "youtube", "the-state", "team@acme.example", SUMMER)
+    config = settings_for(tmp_path, public_api_url="https://api.example", **SMTP)
+    await Notifier(config).remind(grant, link)
+    (message,) = server.messages
+    assert message["Subject"] == (
+        "ContentGun: YouTube bitte neu verbinden / Please connect YouTube again"
+    )
+    german, english = message.get_content().split("--------------------")
+    for part, details in (
+        (
+            german,
+            ("nicht mehr veröffentlichen", "bis zum 01.07.2026", "löscht ContentGun am 31.12.2026"),
+        ),
+        (
+            english,
+            ("can no longer publish", "until 2026-07-01", "ContentGun deletes on 2026-12-31"),
+        ),
+    ):
+        for detail in (*details, "Acme Films", "YouTube"):
+            assert detail in part
+        assert "  https://api.example/connect/youtube/the-state" in part.splitlines()
+
+
 async def test_mail_console_writes_a_line_without_the_text(tmp_path, server, caplog):
     caplog.set_level(logging.INFO)
     notifier = Notifier(settings_for(tmp_path))

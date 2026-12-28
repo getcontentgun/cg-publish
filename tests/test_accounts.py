@@ -2,8 +2,7 @@ import asyncio
 
 import pytest
 
-from app.notify import Notifier
-from tests.conftest import DAY, HOUR, NOW, agree, bearer, running, settled, stored
+from tests.conftest import DAY, HOUR, NOW, agree, bearer, running, stored, ticks
 
 pytestmark = pytest.mark.usefixtures("no_delays")
 
@@ -78,34 +77,6 @@ async def test_without_an_app_an_account_cannot_be_opened(with_apps, clock, plat
     async with running(config, clock) as client:
         status, body = await ask_for_limits(client)
     assert (status, body["error"]) == (404, "This service has no app at TikTok.")
-
-
-class Reminders:
-    def __init__(self):
-        self.links = []
-        self.failures = 0
-
-
-@pytest.fixture
-def reminders(monkeypatch):
-    taken = Reminders()
-
-    async def remind(self, grant, link):
-        if taken.failures:
-            taken.failures -= 1
-            raise OSError("team@acme.example refused")
-        taken.links.append((grant.tenant, grant.channel, grant.notify, link))
-
-    monkeypatch.setattr(Notifier, "remind", remind)
-    return taken
-
-
-async def ticks(config, clock, *moments):
-    async with running(config, clock) as client:
-        for moment in moments:
-            clock.now = NOW + moment
-            client.app.state.scheduler.tick()
-            await settled(client)
 
 
 async def test_who_connected_an_account_is_reminded_once(with_apps, clock, platforms, reminders):

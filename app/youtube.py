@@ -4,7 +4,7 @@ a video as a file, in parts, and shows it as soon as it has the last one."""
 import asyncio
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -63,6 +63,8 @@ RECEIVED = re.compile(r"bytes=0-([0-9]+)")
 GONE = (404, 410)
 REFUSED = (400, 403)
 METRICS = {"views": "viewCount", "likes": "likeCount", "comments": "commentCount"}
+VIDEO_LIST = "youtube#videoListResponse"
+IDS_PER_REQUEST = 50
 PROCESSED = "processed"
 BROKEN = ("deleted", "failed", "rejected")
 NO_CONSENT = f"The consent is no longer valid. {CONNECT_AGAIN}"
@@ -81,6 +83,13 @@ MEANINGS = {
     "uploadLimitExceeded": "The channel has uploaded as many videos as it may for today.",
     "youtubeSignupRequired": NO_CHANNEL,
 }
+# The reasons after which nothing works until the owner agrees again.
+ENDED = (
+    "authenticatedUserAccountClosed",
+    "authenticatedUserAccountSuspended",
+    "invalid_grant",
+    "invalid_rapt",
+)
 # Why a video does not come out, which YouTube names in a word only.
 FAILURES = {
     "claim": "Somebody else claims rights to the content.",
@@ -113,6 +122,10 @@ class YouTubeError(ChannelError):
         self.reason = reason
 
 
+class ConsentEnded(YouTubeError):
+    """The consent of the owner does not count any more, or the account is gone."""
+
+
 def _body(response: httpx.Response) -> dict[str, Any]:
     try:
         return mapping(response.json())
@@ -139,7 +152,8 @@ def _failure(response: httpx.Response, *secrets: str) -> YouTubeError:
     detail = MEANINGS.get(reason) or (NO_CONSENT if status == 401 else scrub(said, *secrets))
     named = ", ".join(filter(None, (f"HTTP {status}", reason)))
     message = f"YouTube {'failed' if unclear else 'rejected the request'} ({named})"
-    return YouTubeError(
+    kind = ConsentEnded if reason in ENDED else YouTubeError
+    return kind(
         f"{message}: {as_sentence(detail)}" if detail else f"{message}.",
         status=status,
         reason=reason,
@@ -406,6 +420,21 @@ class YouTube:
             raise YouTubeError("YouTube does not find the video any more.")
         counted = mapping(video.get("statistics"))
         return Numbers(**{name: count(counted, metric) for name, metric in METRICS.items()})
+
+    async def existing(self, video_ids: Sequence[str]) -> set[str]:
+        """Which of these videos YouTube still has. It leaves out the others without a word, so an
+        answer counts only if it is a list of videos beyond doubt."""
+        found = set()
+        for start in range(0, len(video_ids), IDS_PER_REQUEST):
+            asked = ",".join(video_ids[start : start + IDS_PER_REQUEST])
+            response = await self._send(
+                "GET", f"{API_URL}/videos", params={"part": "id", "id": asked}
+            )
+            body = _body(response)
+            if body.get("kind") != VIDEO_LIST:
+                raise YouTubeError("YouTube did not answer with a list of videos.")
+            found.update(string(video, "id") for video in mappings(body.get("items")))
+        return found
 
     async def _upload(
         self, video: dict[str, Any], size: int, read: Callable[[int, int], Awaitable[bytes]]

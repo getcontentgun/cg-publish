@@ -55,10 +55,12 @@ from app import channel as channels  # noqa: E402
 from app.channel import SignIn, Tokens  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.main import create_app  # noqa: E402
+from app.notify import Notifier  # noqa: E402
 from app.store import (  # noqa: E402
     OPTIONS,
     Claim,
     Connection,
+    Link,
     Medium,
     Post,
     Store,
@@ -228,6 +230,15 @@ async def running(config: Settings, clock: Clock = time.time) -> AsyncIterator[h
             yield client
 
 
+async def ticks(config: Settings, clock: FakeClock, *moments: int) -> None:
+    """Lets the scheduler of one run of the service look at these moments after NOW."""
+    async with running(config, clock) as client:
+        for moment in moments:
+            clock.now = NOW + moment
+            client.app.state.scheduler.tick()
+            await settled(client)
+
+
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
     async def refuse(self, request):
@@ -286,6 +297,28 @@ def fake(monkeypatch):
     new_client = meta.new_client
     monkeypatch.setattr(meta, "new_client", lambda: new_client(httpx.MockTransport(graph_api)))
     return graph_api
+
+
+class Reminders:
+    """The mails that ask for a consent, in place of sending them."""
+
+    def __init__(self) -> None:
+        self.links: list[tuple[str, str, str, Link]] = []
+        self.failures = 0
+
+
+@pytest.fixture
+def reminders(monkeypatch):
+    taken = Reminders()
+
+    async def remind(self, grant, link):
+        if taken.failures:
+            taken.failures -= 1
+            raise OSError("team@acme.example refused")
+        taken.links.append((grant.tenant, grant.channel, grant.notify, link))
+
+    monkeypatch.setattr(Notifier, "remind", remind)
+    return taken
 
 
 class Platforms:

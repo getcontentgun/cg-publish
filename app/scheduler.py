@@ -9,6 +9,7 @@ from app import tiktok
 from app.accounts import Account, Accounts, NotPossible
 from app.channel import PUBLIC, ChannelError, Content, Image, Prepared, Video
 from app.config import Settings
+from app.consents import Consents
 from app.crypto import SealError
 from app.notify import Notifier
 from app.store import (
@@ -60,12 +61,14 @@ class Scheduler:
         *,
         store: Store,
         accounts: Accounts,
+        consents: Consents,
         notifier: Notifier,
         config: Settings,
         clock: Clock,
     ):
         self._store = store
         self._accounts = accounts
+        self._consents = consents
         self._notifier = notifier
         self._config = config
         self._clock = clock
@@ -103,6 +106,7 @@ class Scheduler:
         """Takes everything that is due and starts to publish it."""
         for claim in self._store.claim_due(self._now()):
             self._spawn(self._publish(claim))
+        self._spawn(self._consents.look_after())
         self._tell()
 
     def _now(self) -> int:
@@ -393,7 +397,7 @@ class Scheduler:
         """Tells who connected an account that its owner has to agree again, with a link for it."""
         link = self._store.new_link(grant.tenant, grant.channel, grant.notify, self._now())
         await self._notifier.remind(grant, link)
-        self._store.reminded(grant, self._now())
+        self._store.update_grant(grant, reminded_at=self._now())
 
 
 def _content(post: Post) -> Content:

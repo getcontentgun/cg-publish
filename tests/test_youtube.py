@@ -17,8 +17,9 @@ from app.channel import (
     Video,
     YouTubeOptions,
 )
+from app.insights import NO_VIDEO
 from app.scheduler import MAYBE_OUT, MAYBE_THERE
-from app.youtube import GRAIN, MOST_GRAINS, YouTubeError, parts_of
+from app.youtube import GRAIN, MOST_GRAINS, ConsentEnded, YouTubeError, parts_of
 from tests.conftest import (
     COVER,
     NOW,
@@ -164,6 +165,7 @@ async def test_a_consent_that_google_no_longer_takes_is_told(app, fake, answer, 
     with pytest.raises(YouTubeError) as failure:
         await app.renew(Tokens("ya29.0", NOW, "1//refresh"))
     assert (failure.value.message, failure.value.temporary) == (message, False)
+    assert isinstance(failure.value, ConsentEnded) is ("invalid_client" not in message)
 
 
 DAILY = "Quota exceeded for quota metric 'Queries' and limit 'defaultPerDayPerProject' of service"
@@ -454,6 +456,23 @@ async def test_the_numbers_come_as_text(account, fake):
         await account.numbers("video-2")
 
 
+async def test_many_videos_are_asked_for_in_groups(account, fake):
+    video_ids = [f"video-{number}" for number in range(101)]
+    fake.videos = dict.fromkeys(video_ids[1:], DATA)
+    assert await account.existing(video_ids) == set(video_ids[1:])
+    asked = [body["id"].split(",") for body in fake.bodies("video")]
+    assert ([len(group) for group in asked], sum(asked, [])) == ([50, 50, 1], video_ids)
+    assert await account.existing([]) == set()
+    assert len(fake.calls) == 3
+
+
+@pytest.mark.parametrize("content", [{"json": {}}, {"json": {"items": []}}, {"text": "<html>"}])
+async def test_only_a_list_of_videos_says_that_one_is_gone(account, fake, content):
+    fake.answer("video", httpx.Response(200, **content))
+    with pytest.raises(YouTubeError, match="did not answer with a list of videos"):
+        await account.existing(["video-1"])
+
+
 @pytest.fixture
 def ready(with_apps, no_delays, fake_assets, platforms):
     platforms.storage.files[VIDEO.url] = DATA
@@ -617,3 +636,12 @@ async def test_the_numbers_of_a_video_leave_out_what_youtube_does_not_count(read
             "error": None,
         }
     ]
+
+
+async def test_a_video_that_was_forgotten_has_no_numbers(ready, clock, fake):
+    store_post(ready, film_of(), youtube={"status": "published", "published_at": NOW})
+    async with running(ready, clock) as client:
+        answer = await client.get("/v1/posts/po_1/insights", headers=bearer("acme-key"))
+    (numbers,) = answer.json()["insights"]["targets"]
+    assert (numbers["views"], numbers["error"]) == (None, NO_VIDEO)
+    assert fake.calls == []

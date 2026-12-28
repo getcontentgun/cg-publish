@@ -75,14 +75,18 @@ class Accounts:
             raise NotPossible(f"{NAMES[channel]} is not connected for this tenant.")
         account_id = accounts[channel]
         if channel not in META:
-            if channel not in self.apps:
-                raise NotPossible(f"This service has no app at {NAMES[channel]}.")
-            access = await self._access(tenant, channel)
-            return self.apps[channel].account(account_id, access)
+            return await self.reach(tenant, channel, account_id)
         graph = meta.Graph(self._client, version=self._version, token=self._store.token(tenant))
         if channel == INSTAGRAM:
             return meta.Instagram(graph, account_id)
         return meta.Facebook(await meta.as_page(graph, account_id), account_id)
+
+    async def reach(self, tenant: str, channel: str, account_id: str) -> Account:
+        """An account that was connected in the browser, even if its tenant may not publish."""
+        if channel not in self.apps:
+            raise NotPossible(f"This service has no app at {NAMES[channel]}.")
+        access = await self._access(tenant, channel)
+        return self.apps[channel].account(account_id, access)
 
     def can_be_connected(self, tenant: str, channel: str) -> bool:
         """Whether the owner of an account can agree to it once more, and that is of use."""

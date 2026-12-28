@@ -17,7 +17,7 @@ from app.accounts import open_apps
 from app.channel import ChannelError, Tokens
 from app.config import Settings, check, settings
 from app.crypto import SealError
-from app.store import CHANNELS, META, NAMES, Connection, Grant, Store, open_store
+from app.store import CHANNELS, META, NAMES, YOUTUBE, Connection, Grant, Store, open_store
 from app.tenants import Tenant, Tenants, open_tenants
 
 PAGE_ID = re.compile(r"[0-9]+")
@@ -75,8 +75,12 @@ def _described(connection: Connection | Grant) -> list[str]:
         f"notifies {connection.notify}",
         f"connected {_day(connection.connected_at)}",
     ]
-    if isinstance(connection, Grant) and connection.until is not None:
-        parts.append(f"lasts until {_day(connection.until)}")
+    if isinstance(connection, Grant):
+        if connection.ended_at is not None:
+            day = _day(connection.kept_until)
+            parts.append(f"its consent has ended, so it is deleted on {day}")
+        elif connection.until is not None:
+            parts.append(f"lasts until {_day(connection.until)}")
     return parts
 
 
@@ -182,6 +186,8 @@ def _withdraw(grant: Grant, config: Settings, store: Store) -> None:
     tokens, reason = _tokens(grant, store)
     store.withdraw(grant.tenant, grant.channel)
     print(f"Disconnected {NAMES[grant.channel]} of {grant.tenant} and deleted its tokens.")
+    if grant.channel == YOUTUBE:
+        print("The service deletes the ids of its videos as well, so there are no more numbers.")
     _end_consent(grant, tokens, reason, config)
 
 

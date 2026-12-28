@@ -39,9 +39,11 @@ Errors always come as `{"ok": false, "error": "A full sentence."}`.
 ```
 
 `id` is the id at the platform. `name` is the user name on Instagram and TikTok, the name of the
-page on Facebook, that of the channel on YouTube and that of the person on LinkedIn. A page without
-a linked Instagram account has no channel `instagram`. A tenant that is not connected gets an empty
-list; the [README](../README.md#connecting-a-tenant) shows how to connect it.
+page on Facebook, that of the channel on YouTube and that of the person on LinkedIn. The name on
+YouTube is read anew every day, the others are those from the day on which the account was
+connected. A page without a linked Instagram account has no channel `instagram`. A tenant that is
+not connected gets an empty list; the [README](../README.md#connecting-a-tenant) shows how to
+connect it.
 
 The tokens of the accounts are in no answer.
 
@@ -273,6 +275,10 @@ TikTok tells the `published_id` some minutes after the post is out, and only tha
 `public`. The service waits five minutes for it. After that, asking for the
 [numbers](#get-v1postsidinsights) of the post looks for it once more, and brings the `permalink`
 along.
+
+On YouTube, both become `null` again when the video is no longer there, which the service looks for
+once a day, and when the channel was disconnected. YouTube does not allow to keep them. The post
+stays `published`, without numbers from then on.
 
 When the service was down at the planned time, it publishes the post up to
 `LATE_TOLERANCE_MINUTES` late. After that the post is `failed`.

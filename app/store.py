@@ -155,6 +155,10 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "ALTER TABLE posts ADD COLUMN options TEXT NOT NULL DEFAULT '{}'",
         "ALTER TABLE post_media ADD COLUMN jpeg_url TEXT NOT NULL DEFAULT ''",
     ),
+    (
+        "ALTER TABLE grants ADD COLUMN checked_at BIGINT",
+        "ALTER TABLE grants ADD COLUMN ended_at BIGINT",
+    ),
 )
 
 
@@ -189,8 +193,9 @@ class Connection:
 @dataclass(frozen=True)
 class Grant:
     """The account one tenant publishes to on a channel whose owner has agreed in the browser.
-    until is when they have to agree again, if the platform tells that. The tokens are not part of
-    it: Store.tokens() is the only way to them."""
+    until is when they have to agree again, if the platform tells that, and ended_at is when it
+    turned out that the consent does not count any more. The tokens are not part of it:
+    Store.tokens() is the only way to them."""
 
     tenant: str
     channel: str
@@ -199,10 +204,17 @@ class Grant:
     notify: str
     connected_at: int
     until: int | None
+    ended_at: int | None = None
 
     @property
     def channels(self) -> tuple[Channel, ...]:
         return (Channel(self.channel, self.account_id, self.name),)
+
+    @property
+    def kept_until(self) -> int | None:
+        """When an account whose consent has ended is deleted, unless its owner agrees again before.
+        That is as long as the link works that they get."""
+        return None if self.ended_at is None else self.ended_at + LINK_S
 
 
 @dataclass(frozen=True)
@@ -496,19 +508,34 @@ class Store:
         return self._grants("tenant = ?", tenant)
 
     def ending(self, before: int, connected_before: int) -> list[Grant]:
-        """The accounts whose owner has to agree again before a time, and was not reminded of it
-        yet."""
+        """The accounts whose owner has to agree again before a time, or already now because the
+        consent has ended, and was not reminded of it yet."""
         return self._grants(
-            "until <= ? AND connected_at <= ? AND reminded_at IS NULL", before, connected_before
+            "(until <= ? OR ended_at IS NOT NULL) AND connected_at <= ? AND reminded_at IS NULL",
+            before,
+            connected_before,
         )
 
-    def reminded(self, grant: Grant, now: int) -> None:
+    def unchecked(self, channel: str, before: int) -> list[Grant]:
+        """The accounts on a channel that were neither connected nor checked after a time."""
+        return self._grants(
+            "channel = ? AND COALESCE(checked_at, connected_at) <= ?", channel, before
+        )
+
+    def lapsed(self, now: int) -> list[Grant]:
+        """The accounts whose consent has ended, and whose owner did not agree again in time."""
+        return [grant for grant in self._grants("ended_at IS NOT NULL") if grant.kept_until <= now]
+
+    def update_grant(self, grant: Grant, **values: object) -> bool:
+        """Sets columns of an account. False if it was disconnected or connected again since."""
+        columns = ", ".join(f"{name} = ?" for name in values)
         with self._transaction():
-            self._db.execute(
-                """UPDATE grants SET reminded_at = ?
+            updated = self._db.execute(
+                f"""UPDATE grants SET {columns}
                 WHERE tenant = ? AND channel = ? AND connected_at = ?""",
-                (now, grant.tenant, grant.channel, grant.connected_at),
+                (*values.values(), grant.tenant, grant.channel, grant.connected_at),
             )
+        return updated.rowcount > 0
 
     def _grants(self, condition: str, *values: object) -> list[Grant]:
         rows = self._db.execute(
@@ -821,6 +848,27 @@ class Store:
                 )
             )"""
         )
+
+    def identified(self, tenant: str, channel: str) -> list[Claim]:
+        """The targets of a tenant on a channel that hold an id of its platform, as far as nothing
+        is left to do for them."""
+        return self._identified(channel, "posts.tenant = ?", tenant)
+
+    def orphaned(self, channel: str) -> list[Claim]:
+        """The same for all tenants that are not connected to the channel any more."""
+        return self._identified(
+            channel, "posts.tenant NOT IN (SELECT tenant FROM grants WHERE channel = ?)", channel
+        )
+
+    def _identified(self, channel: str, condition: str, *values: object) -> list[Claim]:
+        claims = self._claims(
+            f"targets.channel = ? AND targets.container_id IS NOT NULL AND {condition}",
+            channel,
+            *values,
+        )
+        return [
+            claim for claim in claims if claim.target.status != PUBLISHING and not claim.target.owed
+        ]
 
     def reread(self, claim: Claim) -> Claim:
         return Claim(self._posts("id = ?", claim.post.id)[0], claim.channel)

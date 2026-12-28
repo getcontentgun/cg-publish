@@ -156,6 +156,48 @@ Please open this link and agree again with the same account:
 The link works once and until {link_until_en}.
 """
 
+ENDED_BODY = """\
+Guten Tag,
+
+ContentGun kann auf diesem Account nicht mehr veröffentlichen, weil {channel} die Zustimmung dafür \
+nicht mehr annimmt:
+
+  Kanal:   {channel}
+  Account: {account}
+
+Geplante Posts schlagen dort fehl, bis der Account wieder verbunden ist. Bitte öffnen Sie dafür \
+diesen Link und stimmen Sie mit demselben Account noch einmal zu:
+
+  {link}
+
+Der Link funktioniert einmal und bis zum {link_until_de}.
+
+Ohne neue Zustimmung löscht ContentGun am {until_de}, was es von dem Account gespeichert hat: den \
+Zugang, den Namen und die Adressen seiner Videos. Die Videos selbst bleiben auf {channel}. Haben \
+Sie die Zustimmung selbst beendet, müssen Sie also nichts tun.
+
+--------------------
+
+Hello,
+
+ContentGun can no longer publish to this account, because {channel} does not accept the consent \
+for it any more:
+
+  Channel: {channel}
+  Account: {account}
+
+Planned posts will fail there until the account is connected again. To do that, please open this \
+link and agree again with the same account:
+
+  {link}
+
+The link works once and until {link_until_en}.
+
+Without a new consent, ContentGun deletes on {until_en} what it has stored about the account: the \
+access, the name and the addresses of its videos. The videos themselves stay on {channel}. So if \
+you ended the consent yourself, there is nothing to do.
+"""
+
 MAILS = {
     FAILED: (FAILED_SUBJECT, FAILED_BODY),
     UNKNOWN: (UNKNOWN_SUBJECT, UNKNOWN_BODY),
@@ -200,9 +242,12 @@ def failure_mail(claim: Claim, connection: Connection | Grant, sender: str) -> E
 
 
 def reminder_mail(grant: Grant, link: Link, address: str, sender: str) -> EmailMessage:
-    """What the one who connected an account is told before its owner has to agree again. address is
-    that of the link."""
-    until, link_until = local(grant.until), local(link.expires_at)
+    """What the one who connected an account is told before its owner has to agree again, or once
+    the consent has ended. address is that of the link."""
+    body, last = REMINDER_BODY, grant.until
+    if grant.ended_at is not None:
+        body, last = ENDED_BODY, grant.kept_until
+    until, link_until = local(last), local(link.expires_at)
     texts = {
         "channel": NAMES[grant.channel],
         "account": grant.name,
@@ -212,7 +257,7 @@ def reminder_mail(grant: Grant, link: Link, address: str, sender: str) -> EmailM
         "link_until_de": link_until.strftime("%d.%m.%Y"),
         "link_until_en": link_until.strftime("%Y-%m-%d"),
     }
-    return _message(REMINDER_SUBJECT, REMINDER_BODY, texts, sender, grant.notify)
+    return _message(REMINDER_SUBJECT, body, texts, sender, grant.notify)
 
 
 def _message(
@@ -230,9 +275,9 @@ def _message(
 
 
 class Notifier:
-    """Tells who connected a tenant that a target did not work out, or not in full, and when the
-    consent for an account is about to end: by mail, or with MAIL=console by a line in the log,
-    which leaves out the text of the post and the link."""
+    """Tells who connected a tenant that a target did not work out, or not in full, and that the
+    consent for an account is about to end or has ended: by mail, or with MAIL=console by a line in
+    the log, which leaves out the text of the post and the link."""
 
     def __init__(self, config: Settings):
         self._config = config

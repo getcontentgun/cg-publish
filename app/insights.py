@@ -6,12 +6,17 @@ from typing import Any
 from app.accounts import Account, Accounts, NotPossible
 from app.channel import PUBLIC, ChannelError, Numbers
 from app.crypto import SealError
-from app.store import PUBLISHED, TIKTOK, Claim, Post, Store, Target, platform
+from app.store import PUBLISHED, TIKTOK, YOUTUBE, Claim, Post, Store, Target, platform
 
 logger = logging.getLogger(__name__)
 
 # The remote MCP server waits 30 seconds for the answer.
 TIMEOUT_S = 20.0
+# YouTube always tells the id of a video, but app/consents.py does not keep it for ever.
+NO_VIDEO = (
+    "The video is not on YouTube any more, or the channel was disconnected since, so there are no "
+    "numbers."
+)
 
 
 async def numbers_of(
@@ -28,6 +33,8 @@ async def _of_target(
 ) -> dict[str, Any]:
     numbers, reason = Numbers(), None
     try:
+        if target.published_id is None and target.channel == YOUTUBE:
+            raise NotPossible(NO_VIDEO)
         if target.published_id is None and target.channel != TIKTOK:
             raise NotPossible(
                 f"{platform(target.channel)} did not tell the id of the post, so its numbers stay "

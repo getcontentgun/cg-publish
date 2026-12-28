@@ -117,27 +117,35 @@ client that it was given to.
   same, and the mail says that its cover is missing.
 - Google counts for the whole project, so for all tenants together: 100 videos a day, and 10,000
   units for everything else. A cover and a comment take 50 units each, a look at the state of a
-  video or at its numbers takes one. That is enough for about 70 videos a day with both. The day
-  begins at midnight in California. More has to be applied for.
-- The consent lasts as long as the service uses it at least every six months. Google also deletes a
-  client that nobody has used for six months, and writes 30 days before.
-- YouTube can cut off a project that has not been used for 90 days.
+  video or at its numbers takes one. That is enough for about 70 videos a day with both. The
+  [daily look](#youtubes-rules-for-stored-data) at a channel takes one unit, and one more for every
+  50 videos. The day begins at midnight in California. More has to be applied for.
+- Google ends a consent that nobody has used for six months. It also deletes a client after that
+  time, and writes 30 days before. YouTube can cut off a project after 90 days without use. The daily
+  look uses all three, so this matters only while no channel is connected.
 
 ## YouTube's rules for stored data
 
 YouTube's [policies](https://developers.google.com/youtube/terms/developer-policies) hold from the
-first connected channel on. Of what the service stores, they mean the name and the id of a channel
-and the ids of its videos:
+first connected channel on. Of what the service stores, they mean the name and the id of a channel,
+and the ids and addresses of its videos. The service follows them by itself:
 
-- After 30 days it has to be read anew or deleted.
-- When the owner has ended the consent at Google, it has to be deleted within 30 days, and the
-  service has to look regularly whether that is so.
-- When the owner asks for it, or has ended the consent here, it has to be deleted within seven days.
+| What YouTube wants | What the service does |
+|---|---|
+| After 30 days, what is stored has to be read anew or deleted | Once a day it reads the name of the channel, and asks which of its videos are still there. Of one that is gone it deletes the id and the address |
+| When the owner has ended the consent at Google, everything has to be deleted within 30 days, and the service has to find that out | The same look shows it. The one given to `--notify` gets a mail with a new link, and seven days later the service deletes the channel, and the ids and addresses of its videos. If the owner agrees again before that, they stay |
+| When the owner has ended the consent here, or asks for it, everything has to be deleted within seven days | `python -m app.admin disconnect <tenant> youtube` ends the consent at Google and deletes the channel, and the service deletes the ids and addresses within a minute. `python -m app.admin delete <tenant>` deletes everything about the tenant |
 
-The service does not do the first two by itself yet. Until it does, connect each channel once a
-month with a new link, which reads its name anew. `python -m app.admin disconnect <tenant> youtube`
-ends the consent at Google and deletes the channel, but not the ids of its videos.
-`python -m app.admin delete <tenant>` deletes everything about the tenant.
+None of this changes anything on YouTube. The posts stay in ContentGun, too, but without an address
+and without numbers. A tenant for whom publishing is switched off is no exception: what is stored
+counts, not what is published.
+
+Two things are left to do by hand:
+
+- When a look fails for another reason, such as a wrong secret, the log says `Not checked`, and the
+  next one follows a day later. Nothing is deleted then. If that goes on for 30 days, disconnect the
+  channel.
+- A backup holds the same data. Delete it after 30 days.
 
 ## Google's check
 

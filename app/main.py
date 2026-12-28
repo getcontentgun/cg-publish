@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from app import __version__, assets, channel, meta
 from app.accounts import Accounts, open_apps
 from app.config import Settings, check, settings
+from app.consents import Consents
 from app.errors import register_exception_handlers
 from app.logs import configure_logging
 from app.notify import Notifier
@@ -45,6 +46,7 @@ async def lifespan(app: FastAPI):
             scheduler = Scheduler(
                 store=store,
                 accounts=accounts,
+                consents=Consents(store, accounts, clock),
                 notifier=Notifier(config),
                 config=config,
                 clock=clock,
